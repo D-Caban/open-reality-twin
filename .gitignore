@@ -14,3 +14,6 @@ api/**/__pycache__/
 .pytest_cache/
 .venv/
 web/dist/
+# Local large demo links (do not publish CSE / warehouse clouds)
+web/public/samples/warehouse_pointcloud.ply
+web/public/samples/*.symlink.ply

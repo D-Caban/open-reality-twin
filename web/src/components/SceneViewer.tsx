@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber'
-import { OrbitControls } from '@react-three/drei'
+import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
 import type { PlyCloud } from '../lib/ply'
 import type { SegObject } from '../lib/api'
@@ -18,9 +17,17 @@ type Props = {
 }
 
 const CLICK_PX = 6
+const LOOK_SENS = 0.0022
+const WORLD_UP = new THREE.Vector3(0, 1, 0)
+
+function sceneRadius(cloud: PlyCloud): number {
+  const { min, max } = cloud.bbox
+  const size = new THREE.Vector3(max[0] - min[0], max[1] - min[1], max[2] - min[2])
+  return Math.max(size.length() * 0.6, 1)
+}
 
 function FitCamera({ cloud }: { cloud: PlyCloud }) {
-  const { camera, controls } = useThree()
+  const { camera } = useThree()
   useEffect(() => {
     const { min, max } = cloud.bbox
     const center = new THREE.Vector3(
@@ -28,20 +35,14 @@ function FitCamera({ cloud }: { cloud: PlyCloud }) {
       (min[1] + max[1]) / 2,
       (min[2] + max[2]) / 2,
     )
-    const size = new THREE.Vector3(max[0] - min[0], max[1] - min[1], max[2] - min[2])
-    const radius = Math.max(size.length() * 0.6, 1)
+    const radius = sceneRadius(cloud)
     const cam = camera as THREE.PerspectiveCamera
     cam.near = Math.max(radius / 1000, 0.01)
     cam.far = radius * 50
-    cam.position.set(center.x + radius, center.y + radius * 0.55, center.z + radius)
+    cam.position.set(center.x + radius * 0.35, center.y + radius * 0.25, center.z + radius * 0.55)
     cam.lookAt(center)
     cam.updateProjectionMatrix()
-    const orbit = controls as unknown as { target: THREE.Vector3; update: () => void } | null
-    if (orbit?.target) {
-      orbit.target.copy(center)
-      orbit.update()
-    }
-  }, [camera, cloud, controls])
+  }, [camera, cloud])
   return null
 }
 
@@ -55,6 +56,138 @@ function PickThreshold({ cloud }: { cloud: PlyCloud }) {
   return null
 }
 
+/** WASD + mouse-look FPS nav; ground-relative forward; does not capture left-click select. */
+function GameNavControls({ cloud }: { cloud: PlyCloud }) {
+  const { camera, gl } = useThree()
+  const keys = useRef(new Set<string>())
+  const rightLook = useRef(false)
+  const euler = useRef(new THREE.Euler(0, 0, 0, 'YXZ'))
+  const forward = useRef(new THREE.Vector3())
+  const right = useRef(new THREE.Vector3())
+  const baseSpeed = useRef(sceneRadius(cloud) * 0.55)
+  const speedScale = useRef(1)
+
+  useEffect(() => {
+    baseSpeed.current = sceneRadius(cloud) * 0.55
+  }, [cloud])
+
+  useEffect(() => {
+    const el = gl.domElement
+    el.style.touchAction = 'none'
+    el.tabIndex = 0
+
+    const isTypingTarget = (t: EventTarget | null) =>
+      t instanceof HTMLInputElement ||
+      t instanceof HTMLTextAreaElement ||
+      t instanceof HTMLSelectElement ||
+      (t instanceof HTMLElement && t.isContentEditable)
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return
+      keys.current.add(e.code)
+      if (e.code === 'Space') e.preventDefault()
+      if (e.code === 'KeyL') {
+        if (document.pointerLockElement === el) document.exitPointerLock()
+        else void el.requestPointerLock()
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      keys.current.delete(e.code)
+    }
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button === 2) {
+        rightLook.current = true
+        el.focus()
+        try {
+          el.setPointerCapture(e.pointerId)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const endRightLook = (e: PointerEvent) => {
+      if (e.button === 2 || rightLook.current) {
+        rightLook.current = false
+        try {
+          el.releasePointerCapture(e.pointerId)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      const locked = document.pointerLockElement === el
+      if (!rightLook.current && !locked) return
+      euler.current.setFromQuaternion(camera.quaternion)
+      euler.current.y -= e.movementX * LOOK_SENS
+      euler.current.x -= e.movementY * LOOK_SENS
+      const lim = Math.PI / 2 - 0.02
+      euler.current.x = Math.max(-lim, Math.min(lim, euler.current.x))
+      camera.quaternion.setFromEuler(euler.current)
+    }
+    const onContextMenu = (e: Event) => e.preventDefault()
+    const onWheel = (e: WheelEvent) => {
+      if (isTypingTarget(e.target)) return
+      e.preventDefault()
+      const next = speedScale.current * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
+      speedScale.current = Math.min(8, Math.max(0.15, next))
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    el.addEventListener('pointerdown', onPointerDown)
+    el.addEventListener('pointerup', endRightLook)
+    el.addEventListener('pointercancel', endRightLook)
+    el.addEventListener('pointermove', onPointerMove)
+    el.addEventListener('contextmenu', onContextMenu)
+    el.addEventListener('wheel', onWheel, { passive: false })
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      el.removeEventListener('pointerdown', onPointerDown)
+      el.removeEventListener('pointerup', endRightLook)
+      el.removeEventListener('pointercancel', endRightLook)
+      el.removeEventListener('pointermove', onPointerMove)
+      el.removeEventListener('contextmenu', onContextMenu)
+      el.removeEventListener('wheel', onWheel)
+      if (document.pointerLockElement === el) document.exitPointerLock()
+    }
+  }, [camera, gl])
+
+  useFrame((_, delta) => {
+    const dt = Math.min(delta, 0.05)
+    const k = keys.current
+    const cam = camera
+    const f = forward.current
+    const r = right.current
+
+    cam.getWorldDirection(f)
+    f.y = 0
+    if (f.lengthSq() < 1e-8) {
+      // Looking straight up/down — derive yaw from camera axes
+      f.set(0, 0, -1).applyQuaternion(cam.quaternion)
+      f.y = 0
+    }
+    if (f.lengthSq() < 1e-8) return
+    f.normalize()
+    r.crossVectors(f, WORLD_UP).normalize()
+
+    const boost = k.has('ControlLeft') || k.has('ControlRight') ? 2.4 : 1
+    const step = baseSpeed.current * speedScale.current * boost * dt
+
+    if (k.has('KeyW')) cam.position.addScaledVector(f, step)
+    if (k.has('KeyS')) cam.position.addScaledVector(f, -step)
+    if (k.has('KeyA')) cam.position.addScaledVector(r, -step)
+    if (k.has('KeyD')) cam.position.addScaledVector(r, step)
+    if (k.has('Space') || k.has('KeyE')) cam.position.y += step
+    if (k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyQ')) cam.position.y -= step
+  })
+
+  return null
+}
+
 function PointCloud({
   cloud,
   objects,
@@ -65,7 +198,7 @@ function PointCloud({
   heightFilterOn,
   onSelectObject,
 }: Props & { cloud: PlyCloud }) {
-  const pointer = useRef<{ x: number; y: number } | null>(null)
+  const pointer = useRef<{ x: number; y: number; button: number } | null>(null)
   const indexMap = useRef<Int32Array | null>(null)
 
   const geom = useMemo(() => {
@@ -139,13 +272,18 @@ function PointCloud({
   }, [cloud, objects, selected, pointObjectIndex, heightMin, heightMax, heightFilterOn])
 
   const onPointerDown = (e: ThreeEvent<PointerEvent>) => {
-    pointer.current = { x: e.clientX, y: e.clientY }
+    // Left button only — right-drag is for look; middle is unused here
+    if (e.button !== 0) return
+    if (document.pointerLockElement) return
+    pointer.current = { x: e.clientX, y: e.clientY, button: e.button }
   }
 
   const onPointerUp = (e: ThreeEvent<PointerEvent>) => {
     const start = pointer.current
     pointer.current = null
-    if (!start) return
+    if (!start || start.button !== 0) return
+    if (e.button !== 0) return
+    if (document.pointerLockElement) return
     const dx = e.clientX - start.x
     const dy = e.clientY - start.y
     if (dx * dx + dy * dy > CLICK_PX * CLICK_PX) return
@@ -203,9 +341,9 @@ export function SceneViewer(props: Props) {
           <PointCloud {...props} cloud={props.cloud} />
           <SelectionBox selected={props.selected} />
           <FitCamera cloud={props.cloud} />
+          <GameNavControls cloud={props.cloud} />
         </>
       ) : null}
-      <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
     </Canvas>
   )
 }

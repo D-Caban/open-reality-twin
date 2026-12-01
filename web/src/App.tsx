@@ -128,13 +128,41 @@ export default function App() {
     }
   }, [ingestFile])
 
+  const loadNamedSample = useCallback(
+    async (name: string) => {
+      const safe = name.replace(/[^a-zA-Z0-9._-]/g, '')
+      if (!safe.toLowerCase().endsWith('.ply') && !safe.toLowerCase().endsWith('.pcd')) {
+        setError('Sample file must be .ply or .pcd')
+        return
+      }
+      setBusy(`Loading ${safe}…`)
+      try {
+        const res = await fetch(`/samples/${safe}`)
+        if (!res.ok) throw new Error(`Sample missing: /samples/${safe}`)
+        const blob = await res.blob()
+        const file = new File([blob], safe, { type: 'application/octet-stream' })
+        await ingestFile(file)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        setBusy(null)
+      }
+    },
+    [ingestFile],
+  )
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
+    const named = params.get('file')
+    if (named) {
+      setMode('app')
+      void loadNamedSample(named)
+      return
+    }
     if (params.get('demo') === '1' || params.get('pickdemo') === '1') {
       setMode('app')
       void loadDemo()
     }
-    // One-shot boot from ?demo=1 / ?pickdemo=1
+    // One-shot boot from ?file= / ?demo=1 / ?pickdemo=1
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -341,7 +369,7 @@ export default function App() {
               onSelectObject={selectObject}
             />
             <div className="overlay-hint">
-              Orbit drag · scroll zoom · click points to select objects
+              WASD move · right-drag look (L = pointer lock) · Space/E up · Shift/Q down · scroll speed · click select
               {selected ? ` · selected ${selected.id}` : objects.length ? ' · segment ready' : ''}
             </div>
           </div>
