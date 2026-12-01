@@ -1,11 +1,15 @@
 /** Minimal PLY loader for ASCII / binary little-endian XYZ(+RGB) and Graphdeco Gaussian SH DC. */
 
+import { detectOrientRemap, orientPositionsInPlace, type OrientRemap } from './orient'
+
 export type PlyCloud = {
   positions: Float32Array
   colors: Float32Array
   count: number
   isGaussian: boolean
   bbox: { min: [number, number, number]; max: [number, number, number] }
+  /** Source → Three.js +Y-up remap applied to positions */
+  orient: OrientRemap
 }
 
 type Prop = { name: string; type: string }
@@ -218,5 +222,7 @@ export async function loadPly(buffer: ArrayBuffer): Promise<PlyCloud> {
     }
   }
 
-  return { positions, colors, count: vertexCount, isGaussian, bbox: { min, max } }
+  const orient = detectOrientRemap({ min, max }, positions, vertexCount)
+  const bbox = orientPositionsInPlace(positions, vertexCount, orient)
+  return { positions, colors, count: vertexCount, isGaussian, bbox, orient }
 }

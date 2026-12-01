@@ -8,7 +8,7 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 ## Features (MVP)
 
 - Drag-and-drop **PLY** upload (XYZRGB point clouds and Graphdeco-style Gaussian training PLYs)
-- WebGL viewer with **WASD + mouse-look** navigation (ground-relative; React Three Fiber)
+- WebGL viewer with **Navisworks-style walk** (Y-up auto-orient, floor-plane WASD, mouse look, optional fly)
 - Optional **height (Y) filter**
 - Local **FastAPI** job that runs `seg3d selectables` (plane RANSAC + residual graph/DBSCAN → object PLYs + manifest)
 - Object list → click to highlight AABB / tint → **download object PLY**

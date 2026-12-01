@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { SceneViewer } from './components/SceneViewer'
 import { health, objectDownloadUrl, segmentJob, uploadPly, type SegObject, type SegmentResult } from './lib/api'
+import { orientSegObject, remapName } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 
@@ -33,7 +34,11 @@ export default function App() {
     return [cloud.bbox.min[1], cloud.bbox.max[1]] as [number, number]
   }, [cloud])
 
-  const objects = result?.objects ?? []
+  const objects = useMemo(() => {
+    const raw = result?.objects ?? []
+    if (!cloud?.orient || !raw.length) return raw
+    return raw.map((o) => orientSegObject(o, cloud.orient))
+  }, [result, cloud])
 
   const pointObjectIndex = useMemo(() => {
     if (!cloud || !objects.length) return null
@@ -43,6 +48,13 @@ export default function App() {
   const selectObject = useCallback((obj: SegObject | null) => {
     setSelected(obj)
   }, [])
+
+  // Keep panel selection in oriented object space when remap changes
+  useEffect(() => {
+    if (!selected) return
+    const match = objects.find((o) => o.id === selected.id)
+    if (match && match !== selected) setSelected(match)
+  }, [objects, selected])
 
   useEffect(() => {
     if (!selected) return
@@ -369,7 +381,8 @@ export default function App() {
               onSelectObject={selectObject}
             />
             <div className="overlay-hint">
-              WASD move · right-drag look (L = pointer lock) · Space/E up · Shift/Q down · scroll speed · click select
+              Walk: drag look · WASD · Space/E up · Shift/Q down · F fly · L lock · scroll speed · click select
+              {cloud ? ` · ${remapName(cloud.orient)}` : ''}
               {selected ? ` · selected ${selected.id}` : objects.length ? ' · segment ready' : ''}
             </div>
           </div>
