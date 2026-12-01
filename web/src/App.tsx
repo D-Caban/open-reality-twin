@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
-import { SceneViewer } from './components/SceneViewer'
+import { SceneViewer, type NavMode } from './components/SceneViewer'
 import { health, objectDownloadUrl, segmentJob, uploadPly, type SegObject, type SegmentResult } from './lib/api'
 import { orientSegObject, remapName } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
@@ -26,6 +26,7 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false)
   const [heightFilterOn, setHeightFilterOn] = useState(false)
   const [heightRange, setHeightRange] = useState<[number, number]>([0, 1])
+  const [navMode, setNavMode] = useState<NavMode>('examine')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const objectListRef = useRef<HTMLUListElement>(null)
 
@@ -388,7 +389,7 @@ export default function App() {
                 </p>
               ) : (
                 <ul className="object-list" ref={objectListRef}>
-                  {result.objects.map((obj) => (
+                  {objects.map((obj) => (
                     <li key={obj.id}>
                       <button
                         type="button"
@@ -418,6 +419,22 @@ export default function App() {
           </aside>
 
           <div className="viewer-wrap">
+            <div className="nav-mode-bar" role="group" aria-label="Navigation mode">
+              <button
+                type="button"
+                className={navMode === 'examine' ? 'active' : ''}
+                onClick={() => setNavMode('examine')}
+              >
+                Examine
+              </button>
+              <button
+                type="button"
+                className={navMode === 'walk' ? 'active' : ''}
+                onClick={() => setNavMode('walk')}
+              >
+                Walk
+              </button>
+            </div>
             <SceneViewer
               cloud={cloud}
               objects={objects}
@@ -426,10 +443,13 @@ export default function App() {
               heightMin={heightRange[0]}
               heightMax={heightRange[1]}
               heightFilterOn={heightFilterOn}
+              navMode={navMode}
               onSelectObject={selectObject}
             />
             <div className="overlay-hint">
-              Walk: drag look · WASD · wheel zoom · Space/E up · Shift/Q down · F fly · L lock · Ctrl+wheel speed · click select
+              {navMode === 'examine'
+                ? 'Examine: LMB pan · RMB orbit · wheel zoom · click or Alt+click select'
+                : 'Walk: drag look · WASD · wheel dolly · Space/E up · Shift/Q down · F fly · L lock · click select'}
               {cloud ? ` · ${remapName(cloud.orient)}` : ''}
               {selected ? ` · selected ${selected.id}` : objects.length ? ' · segment ready' : ''}
             </div>

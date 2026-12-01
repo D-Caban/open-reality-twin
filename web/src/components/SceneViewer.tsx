@@ -5,6 +5,8 @@ import type { PlyCloud } from '../lib/ply'
 import type { SegObject } from '../lib/api'
 import { objectAtPoint } from '../lib/pick'
 
+export type NavMode = 'examine' | 'walk'
+
 type Props = {
   cloud: PlyCloud | null
   objects: SegObject[]
@@ -13,6 +15,7 @@ type Props = {
   heightMin: number
   heightMax: number
   heightFilterOn: boolean
+  navMode: NavMode
   onSelectObject: (obj: SegObject | null) => void
 }
 
@@ -37,8 +40,7 @@ function sceneSize(cloud: PlyCloud) {
   }
 }
 
-/** Place camera at eye height on the floor plane, looking horizontally into the scene. */
-function FitCamera({ cloud }: { cloud: PlyCloud }) {
+function FitCamera({ cloud, navMode }: { cloud: PlyCloud; navMode: NavMode }) {
   const { camera } = useThree()
   useEffect(() => {
     const { size, center, floorY, radius } = sceneSize(cloud)
@@ -46,14 +48,19 @@ function FitCamera({ cloud }: { cloud: PlyCloud }) {
     cam.up.copy(WORLD_UP)
     cam.near = Math.max(radius / 2000, 0.01)
     cam.far = Math.max(radius * 80, 500)
-    const eye = Math.min(Math.max(size.y * 0.12, 1.5), Math.max(size.y * 0.35, 1.6))
-    // Start near the south side of the AABB, looking toward center
-    const back = Math.max(size.z * 0.35, radius * 0.2)
-    cam.position.set(center.x, floorY + eye, center.z + back)
-    const target = new THREE.Vector3(center.x, floorY + eye, center.z)
-    cam.lookAt(target)
+
+    if (navMode === 'walk') {
+      const eye = Math.min(Math.max(size.y * 0.12, 1.5), Math.max(size.y * 0.35, 1.6))
+      const back = Math.max(size.z * 0.35, radius * 0.2)
+      cam.position.set(center.x, floorY + eye, center.z + back)
+      cam.lookAt(center.x, floorY + eye, center.z)
+    } else {
+      const dist = Math.max(radius * 1.35, size.length() * 0.55)
+      cam.position.set(center.x + dist * 0.55, center.y + dist * 0.4, center.z + dist * 0.75)
+      cam.lookAt(center)
+    }
     cam.updateProjectionMatrix()
-  }, [camera, cloud])
+  }, [camera, cloud, navMode])
   return null
 }
 
@@ -67,11 +74,131 @@ function PickThreshold({ cloud }: { cloud: PlyCloud }) {
 }
 
 /**
- * Navisworks / Revit-style walk:
- * - Look: left-drag or right-drag (or L pointer-lock); no orbit pivot
- * - Move: WASD on floor plane from yaw; Space/E up, Shift/Q down
- * - F toggles fly (move along look direction, collision-free)
+ * Examine / orbit: left-drag pan, right-drag orbit around target, wheel zoom to target.
+ * No default left-orbit (avoids awkward X-spin).
  */
+function ExamineControls({ cloud }: { cloud: PlyCloud }) {
+  const { camera, gl } = useThree()
+  const target = useRef(new THREE.Vector3())
+  const spherical = useRef(new THREE.Spherical())
+  const dragging = useRef<'pan' | 'orbit' | null>(null)
+  const panOffset = useRef(new THREE.Vector3())
+  const right = useRef(new THREE.Vector3())
+  const up = useRef(new THREE.Vector3())
+  const offset = useRef(new THREE.Vector3())
+
+  const applySpherical = () => {
+    const cam = camera
+    offset.current.setFromSpherical(spherical.current)
+    cam.position.copy(target.current).add(offset.current)
+    cam.up.copy(WORLD_UP)
+    cam.lookAt(target.current)
+  }
+
+  useEffect(() => {
+    const { center, radius } = sceneSize(cloud)
+    target.current.copy(center)
+    offset.current.copy(camera.position).sub(target.current)
+    if (offset.current.lengthSq() < 1e-6) {
+      offset.current.set(radius, radius * 0.45, radius)
+    }
+    spherical.current.setFromVector3(offset.current)
+    spherical.current.makeSafe()
+    applySpherical()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- init from FitCamera pose
+  }, [cloud, camera])
+
+  useEffect(() => {
+    const el = gl.domElement
+    el.style.touchAction = 'none'
+    el.tabIndex = 0
+
+    const isTypingTarget = (t: EventTarget | null) =>
+      t instanceof HTMLInputElement ||
+      t instanceof HTMLTextAreaElement ||
+      t instanceof HTMLSelectElement ||
+      (t instanceof HTMLElement && t.isContentEditable)
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button === 0) dragging.current = 'pan'
+      else if (e.button === 2) dragging.current = 'orbit'
+      else return
+      el.focus()
+      try {
+        el.setPointerCapture(e.pointerId)
+      } catch {
+        /* ignore */
+      }
+    }
+    const endDrag = (e: PointerEvent) => {
+      if (e.button === 0 || e.button === 2 || dragging.current) {
+        dragging.current = null
+        try {
+          el.releasePointerCapture(e.pointerId)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      const mode = dragging.current
+      if (!mode) return
+      const dist = Math.max(spherical.current.radius, 0.5)
+
+      if (mode === 'orbit') {
+        spherical.current.theta -= e.movementX * 0.005
+        spherical.current.phi -= e.movementY * 0.005
+        spherical.current.phi = Math.max(0.08, Math.min(Math.PI - 0.08, spherical.current.phi))
+        spherical.current.makeSafe()
+        applySpherical()
+        return
+      }
+
+      // Pan in camera plane
+      const panSpeed = (dist / Math.max(el.clientHeight, 1)) * 1.35
+      camera.matrix.extractBasis(right.current, up.current, offset.current)
+      panOffset.current
+        .set(0, 0, 0)
+        .addScaledVector(right.current, -e.movementX * panSpeed)
+        .addScaledVector(up.current, e.movementY * panSpeed)
+      target.current.add(panOffset.current)
+      camera.position.add(panOffset.current)
+      // Keep spherical in sync with new target
+      offset.current.copy(camera.position).sub(target.current)
+      spherical.current.setFromVector3(offset.current)
+    }
+    const onWheel = (e: WheelEvent) => {
+      if (isTypingTarget(e.target)) return
+      e.preventDefault()
+      const factor = Math.exp(e.deltaY * 0.0012)
+      spherical.current.radius = Math.min(
+        Math.max(spherical.current.radius * factor, sceneSize(cloud).radius * 0.02),
+        sceneSize(cloud).radius * 40,
+      )
+      applySpherical()
+    }
+    const onContextMenu = (e: Event) => e.preventDefault()
+
+    el.addEventListener('pointerdown', onPointerDown)
+    el.addEventListener('pointerup', endDrag)
+    el.addEventListener('pointercancel', endDrag)
+    el.addEventListener('pointermove', onPointerMove)
+    el.addEventListener('wheel', onWheel, { passive: false })
+    el.addEventListener('contextmenu', onContextMenu)
+    return () => {
+      el.removeEventListener('pointerdown', onPointerDown)
+      el.removeEventListener('pointerup', endDrag)
+      el.removeEventListener('pointercancel', endDrag)
+      el.removeEventListener('pointermove', onPointerMove)
+      el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('contextmenu', onContextMenu)
+    }
+  }, [camera, cloud, gl])
+
+  return null
+}
+
+/** Navisworks-style walk / feet mode. */
 function WalkControls({ cloud }: { cloud: PlyCloud }) {
   const { camera, gl } = useThree()
   const keys = useRef(new Set<string>())
@@ -86,7 +213,8 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
   useEffect(() => {
     const { radius, size } = sceneSize(cloud)
     baseSpeed.current = Math.max(Math.min(radius * 0.35, size.x * 0.4, size.z * 0.4), 2)
-  }, [cloud])
+    euler.current.setFromQuaternion(camera.quaternion, 'YXZ')
+  }, [cloud, camera])
 
   useEffect(() => {
     const el = gl.domElement
@@ -108,9 +236,7 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
       if (isTypingTarget(e.target)) return
       keys.current.add(e.code)
       if (e.code === 'Space') e.preventDefault()
-      if (e.code === 'KeyF' && !e.repeat) {
-        fly.current = !fly.current
-      }
+      if (e.code === 'KeyF' && !e.repeat) fly.current = !fly.current
       if (e.code === 'KeyL' && !e.repeat) {
         if (document.pointerLockElement === el) document.exitPointerLock()
         else {
@@ -124,7 +250,7 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
     }
 
     const onPointerDown = (e: PointerEvent) => {
-      // Left or right button starts look-drag (Navisworks walk); click-select uses small move threshold
+      // Walk look: right-drag or left-drag (left click without move still selects)
       if (e.button === 0 || e.button === 2) {
         lookDrag.current = true
         syncEuler()
@@ -149,7 +275,6 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
     const onPointerMove = (e: PointerEvent) => {
       const locked = document.pointerLockElement === el
       if (!lookDrag.current && !locked) return
-      // Ignore tiny jitter so a click can still select
       if (!locked && Math.abs(e.movementX) + Math.abs(e.movementY) < 0.5) return
       euler.current.y -= e.movementX * LOOK_SENS
       euler.current.x -= e.movementY * LOOK_SENS
@@ -164,7 +289,6 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
     const onWheel = (e: WheelEvent) => {
       if (isTypingTarget(e.target)) return
       e.preventDefault()
-      // Ctrl/Meta+wheel: adjust walk speed. Plain wheel: dolly along look (Navisworks zoom).
       if (e.ctrlKey || e.metaKey) {
         const next = speedScale.current * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
         speedScale.current = Math.min(10, Math.max(0.12, next))
@@ -218,7 +342,6 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
     cam.getWorldDirection(f)
     const lookDir = f.clone()
 
-    // Walk: project onto floor plane. Fly: use full look direction for WASD.
     if (!fly.current) {
       f.y = 0
       if (f.lengthSq() < 1e-8) {
@@ -264,9 +387,10 @@ function PointCloud({
   heightMin,
   heightMax,
   heightFilterOn,
+  navMode,
   onSelectObject,
 }: Props & { cloud: PlyCloud }) {
-  const pointer = useRef<{ x: number; y: number; button: number } | null>(null)
+  const pointer = useRef<{ x: number; y: number; button: number; alt: boolean } | null>(null)
   const indexMap = useRef<Int32Array | null>(null)
 
   const geom = useMemo(() => {
@@ -342,7 +466,12 @@ function PointCloud({
   const onPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (e.button !== 0) return
     if (document.pointerLockElement) return
-    pointer.current = { x: e.clientX, y: e.clientY, button: e.button }
+    pointer.current = {
+      x: e.clientX,
+      y: e.clientY,
+      button: e.button,
+      alt: e.altKey,
+    }
   }
 
   const onPointerUp = (e: ThreeEvent<PointerEvent>) => {
@@ -353,8 +482,11 @@ function PointCloud({
     if (document.pointerLockElement) return
     const dx = e.clientX - start.x
     const dy = e.clientY - start.y
-    // Only select on a true click — look-drags move more than this
-    if (dx * dx + dy * dy > CLICK_PX * CLICK_PX) return
+    const moved = dx * dx + dy * dy > CLICK_PX * CLICK_PX
+    const alt = start.alt || e.altKey
+    // LMB pan/look must not steal selects: click-without-drag or Alt+click only.
+    if (moved && !alt) return
+    void navMode
     if (!objects.length) return
 
     e.stopPropagation()
@@ -411,8 +543,12 @@ export function SceneViewer(props: Props) {
           <PickThreshold cloud={props.cloud} />
           <PointCloud {...props} cloud={props.cloud} />
           <SelectionBox selected={props.selected} />
-          <FitCamera cloud={props.cloud} />
-          <WalkControls cloud={props.cloud} />
+          <FitCamera cloud={props.cloud} navMode={props.navMode} />
+          {props.navMode === 'examine' ? (
+            <ExamineControls cloud={props.cloud} />
+          ) : (
+            <WalkControls cloud={props.cloud} />
+          )}
         </>
       ) : null}
     </Canvas>
