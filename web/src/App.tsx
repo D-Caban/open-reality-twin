@@ -15,6 +15,12 @@ export default function App() {
   const [result, setResult] = useState<SegmentResult | null>(null)
   const [selected, setSelected] = useState<SegObject | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [segProgress, setSegProgress] = useState<{
+    active: boolean
+    stage: string
+    /** 0–100 when known; null = indeterminate */
+    percent: number | null
+  }>({ active: false, stage: '', percent: null })
   const [error, setError] = useState<string | null>(null)
   const [apiOk, setApiOk] = useState<boolean | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -107,8 +113,22 @@ export default function App() {
       setError('Upload to API first (start the Python API, then re-drop the file).')
       return
     }
-    setBusy('Running selectables segmentation…')
+    const stages = [
+      'Queuing segmentation job…',
+      'Loading point cloud…',
+      'Detecting structure planes…',
+      'Clustering residual objects…',
+      'Writing selectables…',
+    ] as const
+    let stageIdx = 0
+    setBusy(stages[0])
+    setSegProgress({ active: true, stage: stages[0], percent: null })
     setError(null)
+    const tick = window.setInterval(() => {
+      stageIdx = Math.min(stageIdx + 1, stages.length - 1)
+      setBusy(stages[stageIdx])
+      setSegProgress({ active: true, stage: stages[stageIdx], percent: null })
+    }, 2800)
     try {
       const res = await segmentJob(jobId, {
         max_planes: 6,
@@ -117,12 +137,15 @@ export default function App() {
         max_objects: 30,
         method: 'graph',
       })
+      setSegProgress({ active: true, stage: 'Finalizing…', percent: 100 })
       setResult(res)
       setSelected(res.objects[0] ?? null)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
+      window.clearInterval(tick)
       setBusy(null)
+      setSegProgress({ active: false, stage: '', percent: null })
     }
   }, [jobId])
 
@@ -278,7 +301,32 @@ export default function App() {
                 <span>API</span>
                 <span>{apiOk === null ? '…' : apiOk ? 'seg3d ready' : 'offline / no seg3d'}</span>
               </div>
-              {busy ? <p className="status">{busy}</p> : null}
+              {busy && !segProgress.active ? <p className="status">{busy}</p> : null}
+              {segProgress.active ? (
+                <div className="progress-block" aria-live="polite">
+                  <div className="progress-label">
+                    <span>{segProgress.stage}</span>
+                    <span>{segProgress.percent == null ? '…' : `${segProgress.percent}%`}</span>
+                  </div>
+                  <div
+                    className={`progress-track${segProgress.percent == null ? ' indeterminate' : ''}`}
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={segProgress.percent ?? undefined}
+                    aria-valuetext={segProgress.stage}
+                  >
+                    <div
+                      className="progress-fill"
+                      style={
+                        segProgress.percent == null
+                          ? undefined
+                          : { width: `${Math.max(0, Math.min(100, segProgress.percent))}%` }
+                      }
+                    />
+                  </div>
+                </div>
+              ) : null}
               {error ? <p className="status error">{error}</p> : null}
               <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.75rem', flexWrap: 'wrap' }}>
                 <button type="button" disabled={!jobId || !!busy} onClick={() => void runSegment()}>
@@ -381,7 +429,7 @@ export default function App() {
               onSelectObject={selectObject}
             />
             <div className="overlay-hint">
-              Walk: drag look · WASD · Space/E up · Shift/Q down · F fly · L lock · scroll speed · click select
+              Walk: drag look · WASD · wheel zoom · Space/E up · Shift/Q down · F fly · L lock · Ctrl+wheel speed · click select
               {cloud ? ` · ${remapName(cloud.orient)}` : ''}
               {selected ? ` · selected ${selected.id}` : objects.length ? ' · segment ready' : ''}
             </div>

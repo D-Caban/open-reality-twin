@@ -160,11 +160,24 @@ function WalkControls({ cloud }: { cloud: PlyCloud }) {
       camera.quaternion.setFromEuler(euler.current)
     }
     const onContextMenu = (e: Event) => e.preventDefault()
+    const look = new THREE.Vector3()
     const onWheel = (e: WheelEvent) => {
       if (isTypingTarget(e.target)) return
       e.preventDefault()
-      const next = speedScale.current * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
-      speedScale.current = Math.min(10, Math.max(0.12, next))
+      // Ctrl/Meta+wheel: adjust walk speed. Plain wheel: dolly along look (Navisworks zoom).
+      if (e.ctrlKey || e.metaKey) {
+        const next = speedScale.current * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
+        speedScale.current = Math.min(10, Math.max(0.12, next))
+        return
+      }
+      camera.getWorldDirection(look)
+      const distance =
+        baseSpeed.current *
+        speedScale.current *
+        0.22 *
+        Math.sign(-e.deltaY || 0) *
+        Math.min(3, Math.max(0.35, Math.abs(e.deltaY) / 100))
+      if (distance !== 0) camera.position.addScaledVector(look, distance)
     }
     const onLockChange = () => {
       if (document.pointerLockElement === el) syncEuler()
