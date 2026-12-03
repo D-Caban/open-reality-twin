@@ -1,11 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { SceneViewer, type NavMode } from './components/SceneViewer'
-import { health, objectDownloadUrl, segmentJob, uploadPly, type SegObject, type SegmentResult } from './lib/api'
+import {
+  askScene,
+  health,
+  objectDownloadUrl,
+  segmentJob,
+  uploadPly,
+  type AskResult,
+  type Box,
+  type ChatTurn,
+  type SegObject,
+  type SegmentResult,
+} from './lib/api'
 import { orientSegObject, remapName } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 
 type Mode = 'landing' | 'app'
+
+const ASK_SUGGESTIONS = [
+  'What is in this scan?',
+  'How full are the racks, level by level?',
+  'Can a 1.5 m wide reach truck use every aisle right now?',
+  'Find open floor for a 4 x 3 m staging area',
+  'How many dock doors are there?',
+]
 
 export default function App() {
   const [mode, setMode] = useState<Mode>('landing')
@@ -27,6 +46,10 @@ export default function App() {
   const [heightFilterOn, setHeightFilterOn] = useState(false)
   const [heightRange, setHeightRange] = useState<[number, number]>([0, 1])
   const [navMode, setNavMode] = useState<NavMode>('examine')
+  const [question, setQuestion] = useState('')
+  const [asking, setAsking] = useState(false)
+  const [askLog, setAskLog] = useState<{ q: string; res: AskResult }[]>([])
+  const [highlight, setHighlight] = useState<AskResult['highlight'] | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const objectListRef = useRef<HTMLUListElement>(null)
 
@@ -46,6 +69,47 @@ export default function App() {
     if (!cloud?.orient || !raw.length) return raw
     return raw.map((o) => orientSegObject(o, cloud.orient))
   }, [result, cloud])
+
+  // Answer highlights arrive in the scan's original frame; orient them like objects.
+  const orientedHighlight = useMemo(() => {
+    if (!highlight) return { boxes: [] as Box[], markers: [] as number[][] }
+    const orientBox = (b: Box): Box => {
+      if (!cloud?.orient) return b
+      const fake: SegObject = { id: '', kind: '', label: '', aabb: { min: b.min, max: b.max }, centroid: b.min, point_count: 0, path: '' }
+      return { ...orientSegObject(fake, cloud.orient).aabb, id: b.id }
+    }
+    const orientPoint = (p: number[]) => (cloud?.orient ? orientBox({ min: p, max: p }).min : p)
+    return {
+      boxes: [...highlight.boxes, ...highlight.areas].map(orientBox),
+      markers: highlight.markers.map(orientPoint),
+    }
+  }, [highlight, cloud])
+
+  const ask = useCallback(
+    async (q: string) => {
+      const text = q.trim()
+      if (!jobId || !text || asking) return
+      setAsking(true)
+      setError(null)
+      const history: ChatTurn[] = askLog
+        .slice(-4)
+        .flatMap((t) => [
+          { role: 'user' as const, content: t.q },
+          { role: 'assistant' as const, content: t.res.answer },
+        ])
+      try {
+        const res = await askScene(jobId, text, history)
+        setAskLog((log) => [...log, { q: text, res }])
+        setHighlight(res.highlight)
+        setQuestion('')
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setAsking(false)
+      }
+    },
+    [jobId, asking, askLog],
+  )
 
   const pointObjectIndex = useMemo(() => {
     if (!cloud || !objects.length) return null
@@ -74,6 +138,8 @@ export default function App() {
     setResult(null)
     setSelected(null)
     setJobId(null)
+    setAskLog([])
+    setHighlight(null)
     setBusy('Parsing PLY…')
     try {
       const buf = await file.arrayBuffer()
@@ -114,37 +180,34 @@ export default function App() {
       setError('Upload to API first (start the Python API, then re-drop the file).')
       return
     }
-    const stages = [
-      'Queuing segmentation job…',
-      'Loading point cloud…',
-      'Detecting structure planes…',
-      'Clustering residual objects…',
-      'Writing selectables…',
-    ] as const
-    let stageIdx = 0
-    setBusy(stages[0])
-    setSegProgress({ active: true, stage: stages[0], percent: null })
+    const first = 'Queuing segmentation job…'
+    setBusy(first)
+    setSegProgress({ active: true, stage: first, percent: null })
     setError(null)
-    const tick = window.setInterval(() => {
-      stageIdx = Math.min(stageIdx + 1, stages.length - 1)
-      setBusy(stages[stageIdx])
-      setSegProgress({ active: true, stage: stages[stageIdx], percent: null })
-    }, 2800)
+    setAskLog([])
+    setHighlight(null)
     try {
-      const res = await segmentJob(jobId, {
-        max_planes: 6,
-        plane_dist: 0.05,
-        min_object_points: 40,
-        max_objects: 30,
-        method: 'graph',
-      })
+      // Stages come from the API (segmenting → building scene graph)
+      const res = await segmentJob(
+        jobId,
+        {
+          max_planes: 6,
+          plane_dist: 0.05,
+          min_object_points: 40,
+          max_objects: 30,
+          method: 'graph',
+        },
+        (stage) => {
+          setBusy(stage)
+          setSegProgress({ active: true, stage, percent: null })
+        },
+      )
       setSegProgress({ active: true, stage: 'Finalizing…', percent: 100 })
       setResult(res)
       setSelected(res.objects[0] ?? null)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      window.clearInterval(tick)
       setBusy(null)
       setSegProgress({ active: false, stage: '', percent: null })
     }
@@ -416,6 +479,64 @@ export default function App() {
                 </div>
               ) : null}
             </div>
+
+            <div className="panel ask-panel">
+              <h2>Ask the scan</h2>
+              {!result ? (
+                <p className="muted-note">Run segmentation, then ask about objects, racks, aisles, doors or open floor.</p>
+              ) : !result.scene ? (
+                <p className="muted-note">{result.scene_error ?? 'No scene graph for this job. Update seg3d to 0.3 and re-run.'}</p>
+              ) : (
+                <>
+                  <form
+                    className="ask-form"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      void ask(question)
+                    }}
+                  >
+                    <input
+                      id="ask-input"
+                      type="text"
+                      value={question}
+                      placeholder="e.g. Where are the empty slots in R2?"
+                      onChange={(e) => setQuestion(e.target.value)}
+                      disabled={asking}
+                      aria-label="Question about the scan"
+                    />
+                    <button type="submit" disabled={asking || !question.trim()}>
+                      {asking ? '…' : 'Ask'}
+                    </button>
+                  </form>
+                  {!askLog.length ? (
+                    <div className="ask-suggest">
+                      {ASK_SUGGESTIONS.map((s) => (
+                        <button key={s} type="button" className="secondary" onClick={() => void ask(s)}>
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <ol className="ask-log">
+                    {[...askLog].reverse().map((t, k) => (
+                      <li key={askLog.length - k}>
+                        <strong>{t.q}</strong>
+                        <p>{t.res.answer}</p>
+                        <small>
+                          {t.res.mode === 'claude' ? 'Claude' : 'Rules'} · {t.res.tools.join(', ') || 'no tools'}
+                          {t.res.fallback_reason ? ' · Claude unavailable' : ''}
+                        </small>
+                      </li>
+                    ))}
+                  </ol>
+                  {highlight ? (
+                    <button type="button" className="ghost" onClick={() => setHighlight(null)}>
+                      Clear highlight
+                    </button>
+                  ) : null}
+                </>
+              )}
+            </div>
           </aside>
 
           <div className="viewer-wrap">
@@ -445,6 +566,8 @@ export default function App() {
               heightFilterOn={heightFilterOn}
               navMode={navMode}
               onSelectObject={selectObject}
+              highlightBoxes={orientedHighlight.boxes}
+              highlightMarkers={orientedHighlight.markers}
             />
             <div className="overlay-hint">
               {navMode === 'examine'
