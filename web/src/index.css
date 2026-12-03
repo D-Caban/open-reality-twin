@@ -409,3 +409,6 @@ button:disabled {
 .ask-log strong { font-size: 0.88rem; }
 .ask-log p { margin: 0.3rem 0; white-space: pre-wrap; font-size: 0.88rem; line-height: 1.45; }
 .ask-log small { color: var(--muted); font-size: 0.75rem; }
+
+.deliverables { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: baseline; margin-top: 0.6rem; font-size: 0.85rem; }
+.deliverables span { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }

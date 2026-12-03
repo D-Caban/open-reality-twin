@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { SceneViewer, type NavMode } from './components/SceneViewer'
 import {
   askScene,
+  deliverableUrl,
   health,
   objectDownloadUrl,
   segmentJob,
@@ -18,12 +19,16 @@ import { loadPly, type PlyCloud } from './lib/ply'
 
 type Mode = 'landing' | 'app'
 
+// Grouped the way people ask: understand · measure · plan
 const ASK_SUGGESTIONS = [
   'What is in this scan?',
+  'Which rooms are the most cluttered?',
+  'Are all doors wide enough for a wheelchair?',
+  'What is the best route from D1 to S3 for a wheelchair?',
+  'How much paint do I need for the walls of S1?',
   'How full are the racks, level by level?',
   'Can a 1.5 m wide reach truck use every aisle right now?',
   'Find open floor for a 4 x 3 m staging area',
-  'How many dock doors are there?',
 ]
 
 export default function App() {
@@ -522,8 +527,8 @@ export default function App() {
                       <li key={askLog.length - k}>
                         <strong>{t.q}</strong>
                         <p>{t.res.answer}</p>
-                        <small>
-                          {t.res.mode === 'claude' ? 'Claude' : 'Rules'} · {t.res.tools.join(', ') || 'no tools'}
+                        <small title={(t.res.trace ?? []).map((s) => `${s.tool}(${JSON.stringify(s.args ?? {})})`).join('\n')}>
+                          {t.res.mode === 'claude' ? 'Claude' : 'Rules'} · {t.res.tools.join(' → ') || 'no tools'}
                           {t.res.fallback_reason ? ' · Claude unavailable' : ''}
                         </small>
                       </li>
@@ -533,6 +538,20 @@ export default function App() {
                     <button type="button" className="ghost" onClick={() => setHighlight(null)}>
                       Clear highlight
                     </button>
+                  ) : null}
+                  {jobId ? (
+                    <div className="deliverables">
+                      <span>Deliverables</span>
+                      <a href={deliverableUrl(jobId, 'floorplan.svg')} target="_blank" rel="noreferrer">
+                        Floor plan (SVG)
+                      </a>
+                      <a href={deliverableUrl(jobId, 'floorplan.dxf')} download>
+                        DXF
+                      </a>
+                      <a href={deliverableUrl(jobId, 'report.html')} target="_blank" rel="noreferrer">
+                        Audit report
+                      </a>
+                    </div>
                   ) : null}
                 </>
               )}

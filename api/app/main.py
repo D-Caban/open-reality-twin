@@ -256,6 +256,7 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
         return meta
     for stale in ("result.json", "scene.json", "error.log"):
         (job / stale).unlink(missing_ok=True)
+    shutil.rmtree(job / "deliverables", ignore_errors=True)
     _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
     thread = threading.Thread(target=_segment_worker, args=(job, body), daemon=True)
     thread.start()
@@ -295,6 +296,23 @@ def ask_job(job_id: str, req: AskRequest) -> dict[str, Any]:
         return ask(req.question, scene, history=history, mode=req.mode)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html"}
+
+
+@app.get("/jobs/{job_id}/deliverables/{name}")
+def get_deliverable(job_id: str, name: str) -> FileResponse:
+    """Floor plan (SVG / DXF) or audit report (HTML), generated from the scene graph on first request."""
+    if name not in DELIVERABLES:
+        raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
+    job = _job_dir(job_id)
+    out = job / "deliverables"
+    if not (out / name).exists():
+        from seg3d.scene.deliver import write_deliverables
+
+        write_deliverables(get_scene(job_id), out)
+    return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 
 @app.get("/jobs/{job_id}/files/{file_path:path}")

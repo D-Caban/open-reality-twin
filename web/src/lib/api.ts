@@ -47,6 +47,8 @@ export type Box = { min: number[]; max: number[]; id?: string }
 
 /** Highlights are in the scan's original coordinates (orient them like SegObjects). */
 export type AskHighlight = {
+  space_ids?: string[]
+  door_ids?: string[]
   object_ids: string[]
   part_ids: string[]
   boxes: Box[]
@@ -61,6 +63,7 @@ export type AskResult = {
   tools: string[]
   fallback_reason?: string
   highlight: AskHighlight
+  trace?: { tool: string; args?: Record<string, unknown>; ok: boolean }[]
 }
 
 export type ChatTurn = { role: 'user' | 'assistant'; content: string }
@@ -111,6 +114,10 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   })
   if (!res.ok) throw new Error(await res.text())
   return res.json()
+}
+
+export function deliverableUrl(jobId: string, name: 'floorplan.svg' | 'floorplan.dxf' | 'report.html'): string {
+  return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
 }
 
 export function objectDownloadUrl(jobId: string, relPath: string): string {

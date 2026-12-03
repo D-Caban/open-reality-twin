@@ -13,7 +13,7 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 - Local **FastAPI** job that runs `seg3d selectables` (plane RANSAC + residual graph/DBSCAN → object PLYs + manifest)
 - Object list → click to highlight AABB / tint → **download object PLY**
 - **Viewport picking:** click a point belonging to a segmented object to select it (syncs Objects panel)
-- **Ask the scan (VoxelMind):** after segmentation the API builds a voxel scene graph (objects, rack bays / levels / slot occupancy, aisles, dock doors, open floor, headroom). Ask in plain language; answers come from deterministic geometry tools and the objects involved are boxed in the viewer. Claude answers when `ANTHROPIC_API_KEY` is set on the API, otherwise an offline rule-based router does.
+- **Ask the scan (VoxelMind):** after segmentation the API builds a voxel scene graph: objects, spaces (rooms / zones) and their relationships, doors, rack bays / levels / slot occupancy, aisles, open floor, headroom. Ask about rooms and clutter, routes for a given width ("best route from D1 to S3 for a wheelchair"), accessibility, wall / paint areas, rack utilization, aisles and staging space. Ask in plain language; answers come from deterministic geometry tools and the objects involved are boxed in the viewer. Claude answers when `ANTHROPIC_API_KEY` is set on the API, otherwise an offline rule-based router does.
 
 ## Stack
 
@@ -52,6 +52,8 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8787
 ```
 
 Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentation is ready, `"voxelmind": true` means Q&A is ready.
+
+- **Deliverables:** floor plan as SVG or DXF (layered, for CAD) and an HTML audit report, one click from the Ask panel (`GET /jobs/{id}/deliverables/floorplan.svg | floorplan.dxf | report.html`).
 
 API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene` and `POST /jobs/{id}/ask {"question": "..."}`.
 
