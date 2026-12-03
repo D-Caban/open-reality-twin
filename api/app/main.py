@@ -53,6 +53,7 @@ app.add_middleware(
 class SegmentRequest(BaseModel):
     job_id: str | None = None
     max_planes: int = Field(6, ge=0, le=32)
+    max_points: int = Field(3_000_000, ge=10_000, le=20_000_000)  # thinning cap for converted formats
     plane_dist: float = Field(0.03, gt=0)
     min_object_points: int = Field(80, ge=10)
     max_objects: int = Field(40, ge=1, le=200)
@@ -167,12 +168,41 @@ def _public_result(job_id: str, manifest: dict[str, Any], out_dir: Path, scene: 
     return result
 
 
+def _needs_conversion(ply: Path) -> bool:
+    """Mesh PLYs (with faces) are sampled to points first; point / splat PLYs go straight to seg3d."""
+    with ply.open("rb") as fh:
+        head = fh.read(4096).split(b"end_header", 1)[0]
+    return b"element face" in head and b"element face 0" not in head
+
+
+_CONVERT_LOCK = threading.Lock()
+
+
+def _ensure_ply(job: Path, source: Path, max_points: int = 3_000_000) -> Path:
+    """E57, LAS/LAZ, meshes, .splat/.spz, text clouds -> converted.ply (cached) that seg3d and the viewer read."""
+    if source.suffix.lower() == ".ply" and not _needs_conversion(source):
+        return source
+    converted = job / "converted.ply"
+    with _CONVERT_LOCK:
+        if not converted.exists():
+            from seg3d.formats import load_any, write_ply
+
+            _write_meta(job, stage=f"converting {source.suffix[1:].upper()} to PLY")
+            cloud = load_any(source, max_points=max_points)
+            tmp = job / "converted.tmp"
+            write_ply(tmp, cloud)
+            tmp.replace(converted)
+            _write_meta(job, stage=None, source_info={k: v for k, v in cloud.info.items() if isinstance(v, (int, float, str))})
+    return converted
+
+
 def _segment_worker(job: Path, req: SegmentRequest) -> None:
     job_id = job.name
     with _RUN_SLOTS:
         _write_meta(job, status="running", stage="segmenting", started_at=time.time(), error=None)
         try:
             source = next(job.glob("source.*"))
+            source = _ensure_ply(job, source, req.max_points)
             out_dir = job / "selectables"
             if out_dir.exists():
                 shutil.rmtree(out_dir)
@@ -220,8 +250,15 @@ def health() -> dict[str, Any]:
 async def create_job(file: UploadFile = File(...)) -> dict[str, Any]:
     _cleanup_old_jobs()
     name = file.filename or "upload.ply"
-    if not name.lower().endswith((".ply", ".pcd")):
-        raise HTTPException(400, "Upload a .ply or .pcd file")
+    ext = Path(name).suffix.lower()
+    try:
+        from seg3d.formats import SUPPORTED, UNSUPPORTED
+    except ImportError:
+        SUPPORTED, UNSUPPORTED = [".ply", ".pcd"], {}
+    if ext in UNSUPPORTED:
+        raise HTTPException(400, f"{ext} is not supported. {UNSUPPORTED[ext]}")
+    if ext not in SUPPORTED:
+        raise HTTPException(400, f"Upload one of: {' '.join(SUPPORTED)}")
 
     job_id = uuid.uuid4().hex[:12]
     job = DATA_ROOT / job_id
@@ -274,6 +311,20 @@ def get_job(job_id: str) -> dict[str, Any]:
     if result_path.exists():
         meta["result"] = json.loads(result_path.read_text(encoding="utf-8"))
     return meta
+
+
+@app.get("/jobs/{job_id}/preview.ply")
+def preview_ply(job_id: str) -> FileResponse:
+    """The upload as a point PLY (converted from E57 / LAS / mesh / splat when needed) for the browser viewer."""
+    job = _job_dir(job_id)
+    sources = list(job.glob("source.*"))
+    if not sources:
+        raise HTTPException(404, "No uploaded source file on this job")
+    try:
+        path = _ensure_ply(job, sources[0])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(422, f"Could not read {sources[0].suffix} file: {exc}") from exc
+    return FileResponse(path, media_type="application/octet-stream", filename="preview.ply")
 
 
 @app.get("/jobs/{job_id}/scene")

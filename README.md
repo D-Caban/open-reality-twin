@@ -29,8 +29,10 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 |---|---|
 | `.ply` point cloud | Yes (client view + API seg) |
 | `.ply` Graphdeco Gaussian | Yes (view as colored points; seg preserves Gaussian attrs via seg3d) |
-| `.pcd` | Upload accepted by API when Open3D can read it; client preview is PLY-first |
-| `.las` / `.sog` / `.ksplat` / `.splat` / `.spz` | Later — convert to PLY for now |
+| `.e57` / `.las` / `.laz` / `.pcd` / `.pts` / `.xyz` | Yes: the API converts to PLY (`seg3d.formats`), the viewer draws `GET /jobs/{id}/preview.ply`. `.laz` needs `laspy[lazrs]` on the API |
+| Meshes `.obj` / `.stl` / `.glb` / `.gltf` / mesh `.ply` | Yes: sampled to surface points by the API |
+| `.splat` / `.spz` | Yes: splat centres + colour (transparent floaters dropped) |
+| `.rcp` / `.rcs` / `.fbx` / `.ksplat` / `.sog` | No: export E57 (ReCap), GLB (FBX) or PLY (splats) first |
 
 ## Quick start
 

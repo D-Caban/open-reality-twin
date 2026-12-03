@@ -7,6 +7,8 @@ import {
   objectDownloadUrl,
   segmentJob,
   uploadPly,
+  fetchPreviewPly,
+  UPLOAD_ACCEPT,
   type AskResult,
   type Box,
   type ChatTurn,
@@ -145,8 +147,23 @@ export default function App() {
     setJobId(null)
     setAskLog([])
     setHighlight(null)
-    setBusy('Parsing PLY…')
+    const isPly = file.name.toLowerCase().endsWith('.ply')
     try {
+      if (!isPly) {
+        // E57, LAS/LAZ, PCD, meshes, .splat/.spz: the API converts, then the viewer draws its PLY preview
+        setBusy(`Uploading ${file.name}…`)
+        const meta = await uploadPly(file)
+        setJobId(meta.job_id)
+        setApiOk(true)
+        setBusy(`Converting ${file.name.split('.').pop()?.toUpperCase()} to points…`)
+        const ply = await loadPly(await fetchPreviewPly(meta.job_id))
+        setCloud(ply)
+        setFileName(file.name)
+        setHeightRange([ply.bbox.min[1], ply.bbox.max[1]])
+        setMode('app')
+        return
+      }
+      setBusy('Parsing PLY…')
       const buf = await file.arrayBuffer()
       const ply = await loadPly(buf)
       setCloud(ply)
@@ -235,8 +252,8 @@ export default function App() {
   const loadNamedSample = useCallback(
     async (name: string) => {
       const safe = name.replace(/[^a-zA-Z0-9._-]/g, '')
-      if (!safe.toLowerCase().endsWith('.ply') && !safe.toLowerCase().endsWith('.pcd')) {
-        setError('Sample file must be .ply or .pcd')
+      if (!UPLOAD_ACCEPT.split(',').some((ext) => safe.toLowerCase().endsWith(ext))) {
+        setError(`Sample file must be one of ${UPLOAD_ACCEPT}`)
         return
       }
       setBusy(`Loading ${safe}…`)
@@ -333,13 +350,13 @@ export default function App() {
               onDragLeave={() => setDragOver(false)}
               onDrop={onDrop}
             >
-              <strong>Drop PLY here</strong>
-              <p>Point cloud or Graphdeco Gaussian · PCD via API later</p>
+              <strong>Drop a scan here</strong>
+              <p>E57 · LAS/LAZ · PLY · PCD · PTS/XYZ · OBJ/STL/GLB meshes · Gaussian splats (.ply, .splat, .spz). Non-PLY files are converted by the API.</p>
               <div style={{ marginTop: '0.75rem' }}>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".ply,.pcd"
+                  accept={UPLOAD_ACCEPT}
                   hidden
                   onChange={(e) => {
                     const f = e.target.files?.[0]

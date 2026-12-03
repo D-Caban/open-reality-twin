@@ -72,9 +72,27 @@ export async function uploadPly(file: File): Promise<{ job_id: string; filename:
   const body = new FormData()
   body.append('file', file)
   const res = await fetch(`${API_BASE}/jobs`, { method: 'POST', body })
-  if (!res.ok) throw new Error(await res.text())
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
   return res.json()
 }
+
+/** Upload as a point PLY the viewer can draw (the API converts E57, LAS/LAZ, meshes and splats). */
+export async function fetchPreviewPly(jobId: string): Promise<ArrayBuffer> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/preview.ply`)
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
+  return res.arrayBuffer()
+}
+
+/** Formats the upload accepts (point clouds, meshes, Gaussian splats). */
+export const UPLOAD_ACCEPT = '.e57,.las,.laz,.ply,.pcd,.xyz,.pts,.txt,.csv,.obj,.stl,.glb,.gltf,.splat,.spz'
 
 export async function segmentJob(
   jobId: string,
