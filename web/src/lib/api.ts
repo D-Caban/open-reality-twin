@@ -11,6 +11,14 @@ export type SegObject = {
   path: string
 }
 
+export type SceneSummary = {
+  counts: Record<string, number>
+  doors: number
+  aisles: number
+  envelope: { floor_z: number; ceiling_z: number; clear_height: number; footprint: number[]; walls: number }
+  pipeline?: string
+}
+
 export type SegmentResult = {
   job_id: string
   status: string
@@ -19,17 +27,72 @@ export type SegmentResult = {
   object_count?: number
   structure_count?: number
   selectable_count?: number
+  up_axis?: { up: number[]; source: string } | null
   objects: SegObject[]
   overview?: string | null
+  /** VoxelMind scene graph summary (null if it could not be built) */
+  scene?: SceneSummary | null
+  scene_error?: string | null
 }
+
+type JobMeta = {
+  job_id: string
+  status: 'uploaded' | 'queued' | 'running' | 'segmented' | 'failed'
+  stage?: string | null
+  error?: string | null
+  result?: SegmentResult
+}
+
+export type Box = { min: number[]; max: number[]; id?: string }
+
+/** Highlights are in the scan's original coordinates (orient them like SegObjects). */
+export type AskHighlight = {
+  space_ids?: string[]
+  door_ids?: string[]
+  object_ids: string[]
+  part_ids: string[]
+  boxes: Box[]
+  markers: number[][]
+  areas: Box[]
+}
+
+export type AskResult = {
+  answer: string
+  mode: 'claude' | 'rules'
+  model?: string
+  tools: string[]
+  fallback_reason?: string
+  highlight: AskHighlight
+  trace?: { tool: string; args?: Record<string, unknown>; ok: boolean }[]
+}
+
+export type ChatTurn = { role: 'user' | 'assistant'; content: string }
 
 export async function uploadPly(file: File): Promise<{ job_id: string; filename: string; bytes: number }> {
   const body = new FormData()
   body.append('file', file)
   const res = await fetch(`${API_BASE}/jobs`, { method: 'POST', body })
-  if (!res.ok) throw new Error(await res.text())
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
   return res.json()
 }
+
+/** Upload as a point PLY the viewer can draw (the API converts E57, LAS/LAZ, meshes and splats). */
+export async function fetchPreviewPly(jobId: string): Promise<ArrayBuffer> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/preview.ply`)
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
+  return res.arrayBuffer()
+}
+
+/** Formats the upload accepts (point clouds, meshes, Gaussian splats). */
+export const UPLOAD_ACCEPT = '.e57,.las,.laz,.ply,.pcd,.xyz,.pts,.txt,.csv,.obj,.stl,.glb,.gltf,.splat,.spz'
 
 export async function segmentJob(
   jobId: string,
@@ -39,7 +102,9 @@ export async function segmentJob(
     min_object_points: number
     max_objects: number
     method: string
+    up_axis: string
   }>,
+  onStage?: (stage: string) => void,
 ): Promise<SegmentResult> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}/segment`, {
     method: 'POST',
@@ -47,14 +112,37 @@ export async function segmentJob(
     body: JSON.stringify({ job_id: jobId, ...opts }),
   })
   if (!res.ok) throw new Error(await res.text())
+  // The API runs segmentation in the background; poll until it finishes.
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1500))
+    const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
+    if (!poll.ok) throw new Error(await poll.text())
+    const meta: JobMeta = await poll.json()
+    if (meta.status === 'failed') throw new Error(meta.error ?? 'Segmentation failed')
+    if (meta.status === 'segmented' && meta.result) return meta.result
+    onStage?.(meta.stage ? `${meta.stage.charAt(0).toUpperCase()}${meta.stage.slice(1)}…` : 'Working…')
+  }
+}
+
+export async function askScene(jobId: string, question: string, history: ChatTurn[] = []): Promise<AskResult> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, history: history.slice(-8) }),
+  })
+  if (!res.ok) throw new Error(await res.text())
   return res.json()
+}
+
+export function deliverableUrl(jobId: string, name: 'floorplan.svg' | 'floorplan.dxf' | 'report.html'): string {
+  return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
 }
 
 export function objectDownloadUrl(jobId: string, relPath: string): string {
   return `${API_BASE}/jobs/${jobId}/files/${relPath}`
 }
 
-export async function health(): Promise<{ ok: boolean; seg3d: boolean }> {
+export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean }> {
   const res = await fetch(`${API_BASE}/health`)
   if (!res.ok) throw new Error('API unreachable')
   return res.json()

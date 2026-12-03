@@ -394,3 +394,21 @@ button:disabled {
     transform: none;
   }
 }
+
+/* Ask the scan (VoxelMind) */
+.muted-note { margin: 0; color: var(--muted); font-size: 0.9rem; }
+.ask-form { display: flex; gap: 0.4rem; }
+.ask-form input {
+  flex: 1; min-width: 0; padding: 0.5rem 0.6rem; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit;
+}
+.ask-suggest { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.6rem; }
+.ask-suggest button { font-size: 0.8rem; padding: 0.3rem 0.55rem; text-align: left; }
+.ask-log { list-style: none; margin: 0.7rem 0 0.4rem; padding: 0; display: flex; flex-direction: column; gap: 0.7rem; max-height: 22rem; overflow: auto; }
+.ask-log li { border-top: 1px solid var(--line); padding-top: 0.55rem; }
+.ask-log strong { font-size: 0.88rem; }
+.ask-log p { margin: 0.3rem 0; white-space: pre-wrap; font-size: 0.88rem; line-height: 1.45; }
+.ask-log small { color: var(--muted); font-size: 0.75rem; }
+
+.deliverables { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: baseline; margin-top: 0.6rem; font-size: 0.85rem; }
+.deliverables span { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }

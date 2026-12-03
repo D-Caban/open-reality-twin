@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import * as THREE from 'three'
 import type { PlyCloud } from '../lib/ply'
-import type { SegObject } from '../lib/api'
+import type { Box, SegObject } from '../lib/api'
 import { objectAtPoint } from '../lib/pick'
 
 export type NavMode = 'examine' | 'walk'
@@ -17,6 +17,9 @@ type Props = {
   heightFilterOn: boolean
   navMode: NavMode
   onSelectObject: (obj: SegObject | null) => void
+  /** Answer highlights (already oriented to Y-up world space) */
+  highlightBoxes?: Box[]
+  highlightMarkers?: number[][]
 }
 
 const CLICK_PX = 5
@@ -389,6 +392,7 @@ function PointCloud({
   heightFilterOn,
   navMode,
   onSelectObject,
+  highlightBoxes,
 }: Props & { cloud: PlyCloud }) {
   const pointer = useRef<{ x: number; y: number; button: number; alt: boolean } | null>(null)
   const indexMap = useRef<Int32Array | null>(null)
@@ -402,6 +406,7 @@ function PointCloud({
     let write = 0
     const selId = selected?.id ?? null
     const useIndex = Boolean(selId && pointObjectIndex && pointObjectIndex.length === n)
+    const hb = highlightBoxes ?? []
 
     for (let i = 0; i < n; i++) {
       const x = cloud.positions[i * 3]
@@ -418,7 +423,24 @@ function PointCloud({
       let gch = cloud.colors[i * 3 + 1]
       let b = cloud.colors[i * 3 + 2]
 
-      if (useIndex && pointObjectIndex) {
+      if (hb.length) {
+        let hit = false
+        for (const bx of hb) {
+          if (x >= bx.min[0] && x <= bx.max[0] && y >= bx.min[1] && y <= bx.max[1] && z >= bx.min[2] && z <= bx.max[2]) {
+            hit = true
+            break
+          }
+        }
+        if (hit) {
+          r = 0.95
+          gch = 0.68
+          b = 0.3
+        } else {
+          r *= 0.3
+          gch *= 0.3
+          b *= 0.3
+        }
+      } else if (useIndex && pointObjectIndex) {
         const oi = pointObjectIndex[i]
         const obj = oi >= 0 ? objects[oi] : null
         if (obj?.id === selId) {
@@ -461,7 +483,7 @@ function PointCloud({
     g.setAttribute('color', new THREE.BufferAttribute(col.subarray(0, write * 3), 3))
     g.computeBoundingSphere()
     return g
-  }, [cloud, objects, selected, pointObjectIndex, heightMin, heightMax, heightFilterOn])
+  }, [cloud, objects, selected, pointObjectIndex, heightMin, heightMax, heightFilterOn, highlightBoxes])
 
   const onPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (e.button !== 0) return
@@ -526,6 +548,36 @@ function SelectionBox({ selected }: { selected: SegObject | null }) {
   )
 }
 
+function HighlightBoxes({ boxes, markers }: { boxes?: Box[]; markers?: number[][] }) {
+  if (!boxes?.length && !markers?.length) return null
+  return (
+    <group>
+      {(boxes ?? []).map((bx, k) => (
+        <mesh
+          key={`b${k}`}
+          raycast={() => null}
+          position={[(bx.min[0] + bx.max[0]) / 2, (bx.min[1] + bx.max[1]) / 2, (bx.min[2] + bx.max[2]) / 2]}
+        >
+          <boxGeometry
+            args={[
+              Math.max(bx.max[0] - bx.min[0], 0.02),
+              Math.max(bx.max[1] - bx.min[1], 0.02),
+              Math.max(bx.max[2] - bx.min[2], 0.02),
+            ]}
+          />
+          <meshBasicMaterial color="#f2ad4c" wireframe transparent opacity={0.9} />
+        </mesh>
+      ))}
+      {(markers ?? []).map((m, k) => (
+        <mesh key={`m${k}`} position={[m[0], m[1], m[2]]} raycast={() => null}>
+          <sphereGeometry args={[0.18, 10, 8]} />
+          <meshBasicMaterial color="#f2ad4c" />
+        </mesh>
+      ))}
+    </group>
+  )
+}
+
 export function SceneViewer(props: Props) {
   return (
     <Canvas
@@ -543,6 +595,7 @@ export function SceneViewer(props: Props) {
           <PickThreshold cloud={props.cloud} />
           <PointCloud {...props} cloud={props.cloud} />
           <SelectionBox selected={props.selected} />
+          <HighlightBoxes boxes={props.highlightBoxes} markers={props.highlightMarkers} />
           <FitCamera cloud={props.cloud} navMode={props.navMode} />
           {props.navMode === 'examine' ? (
             <ExamineControls cloud={props.cloud} />
