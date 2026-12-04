@@ -29,6 +29,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import store
+
 DATA_ROOT = Path(os.environ.get("ORT_DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD = int(float(os.environ.get("ORT_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
@@ -120,27 +122,64 @@ def question_to_metric(text: str) -> str:
 
 
 # ------------------------------------------------------------------ job store
+# Local disk is the working copy; app.store mirrors it to Vercel Blob when BLOB_READ_WRITE_TOKEN is set, so a
+# job started on one instance can be polled, segmented and downloaded on any other.
 def _job_dir(job_id: str) -> Path:
     if not job_id.isalnum():
         raise HTTPException(400, "Invalid job id")
     path = DATA_ROOT / job_id
-    if not path.exists():
-        raise HTTPException(404, f"Unknown job_id: {job_id}")
+    if not path.exists() or not (path / "meta.json").exists():
+        try:
+            found = store.pull_job(path)
+        except Exception:  # noqa: BLE001 — storage hiccup: treat as unknown
+            found = False
+        if not found:
+            raise HTTPException(404, f"Unknown job_id: {job_id}")
     return path
 
 
+def _local(job: Path, rel: str) -> Path | None:
+    """job/rel on this instance, fetched from shared storage when another instance made it."""
+    path = job / rel
+    if not path.is_file():
+        try:
+            store.get_file(job, rel)
+        except Exception:  # noqa: BLE001
+            pass
+    return path if path.is_file() else None
+
+
 def _read_meta(job: Path) -> dict[str, Any]:
+    if store.enabled():  # the newest status may have been written by the instance running the job
+        try:
+            fresh = store.get_bytes(job.name, "meta.json")
+            if fresh:
+                (job / "meta.json").write_bytes(fresh)
+        except Exception:  # noqa: BLE001
+            pass
     return json.loads((job / "meta.json").read_text(encoding="utf-8"))
 
 
 def _write_meta(job: Path, **updates: Any) -> dict[str, Any]:
     with _LOCK:
-        meta = _read_meta(job) if (job / "meta.json").exists() else {}
+        meta = json.loads((job / "meta.json").read_text(encoding="utf-8")) if (job / "meta.json").exists() else {}
         meta.update(updates)
         tmp = job / "meta.json.tmp"
         tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         tmp.replace(job / "meta.json")
+        try:
+            store.put_file(job, "meta.json")
+        except Exception:  # noqa: BLE001 — local copy still serves this instance
+            pass
     return meta
+
+
+def _share(job: Path, *rels: str) -> None:
+    for rel in rels:
+        try:
+            store.put_file(job, rel)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _cleanup_old_jobs() -> None:
@@ -149,7 +188,8 @@ def _cleanup_old_jobs() -> None:
     cutoff = time.time() - JOB_TTL_H * 3600
     for job in DATA_ROOT.iterdir():
         try:
-            if job.is_dir() and job.stat().st_mtime < cutoff and _read_meta(job).get("status") != "running":
+            meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
+            if job.is_dir() and job.stat().st_mtime < cutoff and meta.get("status") != "running":
                 shutil.rmtree(job, ignore_errors=True)
         except Exception:  # noqa: BLE001 — cleanup is best effort
             continue
@@ -234,7 +274,7 @@ def _ensure_ply(job: Path, source: Path, max_points: int = 3_000_000) -> Path:
         return source
     converted = job / "converted.ply"
     with _CONVERT_LOCK:
-        if not converted.exists():
+        if not converted.exists() and not _local(job, converted.name):
             from seg3d.formats import load_any, write_ply
 
             _write_meta(job, stage=f"converting {source.suffix[1:].upper()} to PLY")
@@ -242,6 +282,7 @@ def _ensure_ply(job: Path, source: Path, max_points: int = 3_000_000) -> Path:
             tmp = job / "converted.tmp"
             write_ply(tmp, cloud)
             tmp.replace(converted)
+            _share(job, converted.name)
             _write_meta(job, stage=None, source_info={k: v for k, v in cloud.info.items() if isinstance(v, (int, float, str))})
     return converted
 
@@ -292,9 +333,13 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
 
             result = _public_result(job_id, manifest, out_dir, scene, scene_error)
             (job / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            if store.enabled():
+                _write_meta(job, stage="saving results")
+                store.put_tree(job, skip=tuple(p.name for p in job.glob("source.*")) + ("meta.json",))
             _write_meta(job, status="segmented", stage=None, finished_at=time.time())
         except Exception as exc:  # noqa: BLE001 — surface pipeline errors to the client
             (job / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+            _share(job, "error.log")
             _write_meta(job, status="failed", stage=None, error=f"Segmentation failed: {exc}")
 
 
@@ -386,6 +431,7 @@ async def create_job(file: UploadFile = File(...)) -> dict[str, Any]:
                 shutil.rmtree(job, ignore_errors=True)
                 raise HTTPException(413, f"File is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
             out.write(chunk)
+    _share(job, dest.name)
     return _write_meta(job, job_id=job_id, filename=Path(name).name, bytes=size, source=dest.name,
                        status="uploaded", created_at=time.time())
 
@@ -420,7 +466,8 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     job = DATA_ROOT / job_id
     job.mkdir(parents=True, exist_ok=True)
-    (job / "upload.part").write_bytes(b"")
+    if not store.enabled():
+        (job / "upload.part").write_bytes(b"")
     return _write_meta(job, job_id=job_id, filename=Path(req.filename).name, bytes=req.bytes, source=f"source{ext}",
                        received=0, status="uploading", created_at=time.time())
 
@@ -429,11 +476,18 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
 async def upload_chunk(job_id: str, offset: int, request: Request) -> dict[str, Any]:
     job = _job_dir(job_id)
     meta = _read_meta(job)
+    data = await request.body()
+    if meta.get("status") != "uploading":
+        raise HTTPException(409, "This job is not receiving an upload")
+    if store.enabled():  # each piece is its own object: the pieces may reach different instances
+        if offset < 0 or offset + len(data) > meta["bytes"] or not data:
+            raise HTTPException(400, "Piece outside the announced size")
+        store.put_bytes(job_id, f"chunks/{offset:015d}", data)
+        return {"job_id": job_id, "received": offset + len(data)}
     part = job / "upload.part"
-    if meta.get("status") != "uploading" or not part.exists():
+    if not part.exists():
         raise HTTPException(409, "This job is not receiving an upload")
     have = part.stat().st_size
-    data = await request.body()
     if offset + len(data) <= have:  # a retried chunk that already arrived
         return {"job_id": job_id, "received": have}
     if offset != have:
@@ -449,13 +503,26 @@ async def upload_chunk(job_id: str, offset: int, request: Request) -> dict[str, 
 def finish_upload(job_id: str) -> dict[str, Any]:
     job = _job_dir(job_id)
     meta = _read_meta(job)
+    if meta.get("status") != "uploading":
+        raise HTTPException(409, "This job is not receiving an upload")
     part = job / "upload.part"
-    if meta.get("status") != "uploading" or not part.exists():
+    if store.enabled():
+        pieces = sorted(store.names(job_id, "chunks/"))
+        offsets = [int(r.rsplit("/", 1)[1]) for r in pieces]
+        with part.open("wb") as fh:
+            for rel, off in zip(pieces, offsets):
+                if off != fh.tell():
+                    raise HTTPException(409, f"Upload incomplete: missing data at byte {fh.tell()}")
+                fh.write(store.get_bytes(job_id, rel) or b"")
+    elif not part.exists():
         raise HTTPException(409, "This job is not receiving an upload")
     got = part.stat().st_size
     if got != meta["bytes"]:
         raise HTTPException(409, f"Upload incomplete: {got} of {meta['bytes']} bytes")
     part.replace(job / meta["source"])
+    if store.enabled():
+        store.put_file(job, meta["source"])
+        store.delete(job_id, pieces)
     return _write_meta(job, status="uploaded", received=got)
 
 
@@ -491,6 +558,8 @@ def get_job(job_id: str) -> dict[str, Any]:
     job = _job_dir(job_id)
     meta = _read_meta(job)
     result_path = job / "result.json"
+    if meta.get("status") == "segmented" and not result_path.exists():
+        _local(job, "result.json")
     if result_path.exists():
         meta["result"] = json.loads(result_path.read_text(encoding="utf-8"))
     return meta
@@ -514,7 +583,7 @@ def preview_ply(job_id: str) -> FileResponse:
 def get_scene(job_id: str, units: str = "m") -> dict[str, Any]:
     """The scene graph; `?units=ft` in feet with heights from the floor (the viewer's in-browser tools)."""
     job = _job_dir(job_id)
-    path = job / "scene.json"
+    path = _local(job, "scene.json") or job / "scene.json"
     if not path.exists():
         raise HTTPException(409, "No scene graph yet: run segmentation first")
     scene = json.loads(path.read_text(encoding="utf-8"))
@@ -529,7 +598,7 @@ def get_scene(job_id: str, units: str = "m") -> dict[str, Any]:
 def get_voxels(job_id: str) -> FileResponse:
     """Voxel model for the 3-D viewer (built with the scene graph)."""
     job = _job_dir(job_id)
-    path = job / "voxels.json"
+    path = _local(job, "voxels.json") or job / "voxels.json"
     if not path.exists():
         raise HTTPException(409, "No voxel model for this job: run segmentation first")
     return FileResponse(path, media_type="application/json")
@@ -560,6 +629,7 @@ def import_scene(body: SceneImport) -> dict[str, Any]:
     result = {"job_id": job_id, "status": "segmented", "objects": [], "object_count": 0,
               "scene": summary, "scene_error": None}
     (job / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    _share(job, "scene.json", "result.json")
     return _write_meta(job, job_id=job_id, filename=Path(body.name).name, status="segmented",
                        created_at=time.time(), result=result)
 
@@ -569,10 +639,12 @@ def get_knowledge(job_id: str) -> FileResponse:
     """The knowledge graph for the page: triples (asserted and inferred), vocabulary, rule findings."""
     job = _job_dir(job_id)
     path = job / "knowledge.json"
-    if not path.exists():
-        if not (job / "scene.json").exists():
+    if not _local(job, "knowledge.json"):
+        if not _local(job, "scene.json"):
             raise HTTPException(409, "No scene graph yet: run segmentation first")
+        _local(job, "voxels.json")
         _write_knowledge(job)
+        _share(job, "scene.json", "voxels.json", "knowledge.json", "knowledge.ttl")
     return FileResponse(path, media_type="application/json")
 
 
@@ -588,8 +660,12 @@ def sparql_job(job_id: str, req: SparqlRequest) -> dict[str, Any]:
     if not have_rdflib():
         raise HTTPException(501, "SPARQL on the server needs rdflib: pip install rdflib owlrl")
     job = _job_dir(job_id)
-    if not (job / "knowledge.ttl").exists():
+    if not _local(job, "knowledge.ttl"):
+        if not _local(job, "scene.json"):
+            raise HTTPException(409, "No scene graph yet: run segmentation first")
+        _local(job, "voxels.json")
         _write_knowledge(job)
+        _share(job, "scene.json", "voxels.json", "knowledge.json", "knowledge.ttl")
     ttl = job / "knowledge.ttl"
     try:
         return sparql(_reasoned_graph(str(ttl), ttl.stat().st_mtime_ns), req.query)
@@ -645,10 +721,10 @@ DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/
 def list_deliverables(job_id: str) -> dict[str, Any]:
     """What this job can hand over: documents (made on first request) and per-object PLYs (made by the job)."""
     job = _job_dir(job_id)
-    if not (job / "scene.json").exists():
+    if not _local(job, "scene.json"):
         raise HTTPException(409, "No scene graph yet: run segmentation first")
     objects = {}
-    if (job / "objects.json").exists():
+    if _local(job, "objects.json"):
         objects = json.loads((job / "objects.json").read_text(encoding="utf-8"))
     docs = ["floorplan.svg", "floorplan.dxf", "report.html"]
     try:
@@ -657,7 +733,7 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
     except ImportError:
         pass
     docs.append("scene.graphml")
-    if (job / "objects.zip").exists():
+    if (job / "objects.zip").exists() or "objects.zip" in store.names(job_id, "objects.zip"):
         docs.append("objects.zip")
     return {"documents": docs, "objects": objects, "units": "ft"}
 
@@ -670,15 +746,16 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
     job = _job_dir(job_id)
     if name == "objects.zip":
-        if not (job / name).exists():
+        if not _local(job, name):
             raise HTTPException(404, "No object point clouds for this job (it has no uploaded scan)")
         return FileResponse(job / name, media_type=DELIVERABLES[name], filename=f"{job_id}-objects.zip")
     out = job / "deliverables"
-    if not (out / name).exists():
+    if not _local(job, f"deliverables/{name}"):
         from seg3d.scene.extras import write_documents
 
         with _CONVERT_LOCK:
-            write_documents(get_scene(job_id, units="m"), out, units="ft")
+            made = write_documents(get_scene(job_id, units="m"), out, units="ft")
+        _share(job, *(f"deliverables/{m}" for m in made))
     if not (out / name).exists():
         raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda)")
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
@@ -690,6 +767,8 @@ def get_file(job_id: str, file_path: str) -> FileResponse:
     target = (job / file_path).resolve()
     if not target.is_relative_to(job.resolve()):
         raise HTTPException(400, "Invalid path")
+    if not target.is_file():
+        _local(job, target.relative_to(job.resolve()).as_posix())
     if not target.is_file():
         raise HTTPException(404, "File not found")
     media = "application/octet-stream"

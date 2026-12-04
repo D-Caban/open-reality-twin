@@ -10,7 +10,7 @@ WORKDIR /srv/api
 COPY pyproject.toml constraints.txt ./
 COPY seg3d ./seg3d
 COPY app ./app
-RUN pip install --no-cache-dir -c constraints.txt ".[formats,interop,llm,knowledge]"
+RUN pip install --no-cache-dir -c constraints.txt ".[formats,interop,llm,knowledge,vercel]"
 
 ENV ORT_DATA_DIR=/tmp/ort-data \
     ORT_ALLOWED_ORIGINS=* \
