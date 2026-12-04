@@ -249,8 +249,12 @@ const RAY_FRAG = /* glsl */ `
   uniform vec3 uGroundColor;   // hemisphere ground * intensity
   uniform float uShadows;
   uniform float uEdge;
+  uniform vec4 uRowX;          // world x = dot( uRowX, vec4( p, 1 ) )
   uniform vec4 uRowY;          // world y = dot( uRowY, vec4( p, 1 ) )
+  uniform vec4 uRowZ;
   uniform vec2 uSection;       // world y range kept
+  uniform vec2 uClipX;         // section box, world x and z ranges kept
+  uniform vec2 uClipZ;
   uniform mat3 uNormalToWorld;
   uniform vec3 fogColor;
   uniform float fogNear;
@@ -267,7 +271,11 @@ const RAY_FRAG = /* glsl */ `
     if ( any( lessThan( p, ivec3( 0 ) ) ) || any( greaterThanEqual( p, D ) ) ) return vec4( 0.0 );
     return texelFetch( uVox, p, 0 );
   }
-  bool kept( vec3 c ) { float y = dot( uRowY, vec4( c, 1.0 ) ); return y >= uSection.x && y <= uSection.y; }
+  bool kept( vec3 c ) {
+    vec4 h = vec4( c, 1.0 );
+    float x = dot( uRowX, h ), y = dot( uRowY, h ), z = dot( uRowZ, h );
+    return y >= uSection.x && y <= uSection.y && x >= uClipX.x && x <= uClipX.y && z >= uClipZ.x && z <= uClipZ.y;
+  }
   float vxOcc( ivec3 p ) { return vxAt( p ).a > 0.5 && kept( vec3( p ) + 0.5 ) ? 1.0 : 0.0; }
   bool brickEmpty( ivec3 b ) { return texelFetch( uBricks, b, 0 ).r < 0.5; }
   // walk the grid from t0: returns t of the first occupied cell (or -1), its cell and entry axis
@@ -522,9 +530,10 @@ export class VoxelModel {
     bricks.unpackAlignment = 1
     bricks.needsUpdate = true
     this.bricks = bricks
-    const rowY = new THREE.Vector4()
     const e = this.matrix.elements
-    rowY.set(e[1], e[5], e[9], e[13])
+    const rowX = new THREE.Vector4(e[0], e[4], e[8], e[12])
+    const rowY = new THREE.Vector4(e[1], e[5], e[9], e[13])
+    const rowZ = new THREE.Vector4(e[2], e[6], e[10], e[14])
     const n3 = new THREE.Matrix3().setFromMatrix4(this.matrix).invert().transpose()
     const mat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -537,7 +546,8 @@ export class VoxelModel {
         uCamObj: { value: new THREE.Vector3() }, uSunObj: { value: new THREE.Vector3(0, 0, 1) },
         uSunColor: { value: new THREE.Color(2, 1.9, 1.7) }, uSkyColor: { value: new THREE.Color(0.9, 0.95, 1) },
         uGroundColor: { value: new THREE.Color(0.5, 0.48, 0.44) }, uShadows: { value: 1 }, uEdge: this.edgeUniform,
-        uRowY: { value: rowY }, uSection: { value: new THREE.Vector2(-1e9, 1e9) }, uNormalToWorld: { value: n3 },
+        uRowX: { value: rowX }, uRowY: { value: rowY }, uRowZ: { value: rowZ }, uSection: { value: new THREE.Vector2(-1e9, 1e9) },
+        uClipX: { value: new THREE.Vector2(-1e9, 1e9) }, uClipZ: { value: new THREE.Vector2(-1e9, 1e9) }, uNormalToWorld: { value: n3 },
       }]),
     })
     // merge() clones values: keep the shared ones shared
@@ -574,7 +584,7 @@ export class VoxelModel {
   }
 
   /** Sun, sky and section for the ray-marching shader (the raster path uses three's lights). */
-  setLighting(l: Lighting, section: [number, number] | null) {
+  setLighting(l: Lighting, section: { y: [number, number] | null; box: THREE.Box3 | null }) {
     const u = this.rayMat?.uniforms
     if (!u) return
     const inv3 = new THREE.Matrix3().setFromMatrix4(this.matrix).invert()
@@ -583,7 +593,10 @@ export class VoxelModel {
     u.uSkyColor.value.copy(l.sky)
     u.uGroundColor.value.copy(l.ground)
     u.uShadows.value = l.shadows ? 1 : 0
-    u.uSection.value.set(section ? section[0] : -1e9, section ? section[1] : 1e9)
+    const y = section.y, b = section.box
+    u.uSection.value.set(y ? y[0] : -1e9, y ? y[1] : 1e9)
+    u.uClipX.value.set(b ? b.min.x : -1e9, b ? b.max.x : 1e9)
+    u.uClipZ.value.set(b ? b.min.z : -1e9, b ? b.max.z : 1e9)
   }
 
   /** Fallback for grids too big for a 3-D texture: one quad per exposed face, AO per vertex. */
@@ -732,6 +745,15 @@ export class VoxelModel {
       out[3 * o + 2] = linToSrgb8(base[3 * v + 2] * a)
     }
     this.colour!.needsUpdate = true
+  }
+
+  /** Human-in-the-loop correction: give every voxel of object `obj` the class `name`. Call paint() after. */
+  relabel(obj: number, name: string): number {
+    let code = this.classNames.indexOf(name)
+    if (code < 0) { code = this.classNames.length; this.classNames.push(name) }
+    let n = 0
+    for (let v = 0; v < this.count; v++) if (this.obj[v] === obj) { this.cls[v] = code; n++ }
+    return n
   }
 
   dispose() {

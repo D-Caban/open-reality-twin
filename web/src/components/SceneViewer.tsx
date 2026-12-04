@@ -7,12 +7,24 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
 import type { PlyCloud } from '../lib/ply'
 import { NavigationController, type NavSettings, type Tool } from '../nav/NavigationController'
-import { SpatialIndex } from '../nav/SpatialIndex'
+import { SpatialIndex, type RayHit } from '../nav/SpatialIndex'
 import { NavHud, NavSettingsPanel, NavToolbar } from '../nav/NavToolbar'
 import { ViewCube } from '../nav/ViewCube'
 import { PointLayer } from '../viewer/PointLayer'
 import type { ColourMode, Lighting, RenderMode, VoxelModel } from '../viewer/VoxelModel'
 import { ftIn } from '../lib/units'
+
+/** What the App can ask of the viewer (analysis, capture, guided walks). */
+export type ViewerApi = {
+  ctl: NavigationController
+  index: () => SpatialIndex | null
+  /** the current view as an image (JPEG), at most maxW pixels wide */
+  capture: (maxW?: number) => Promise<Blob | null>
+  /** floor height under the camera (or the lowest floor of the model) */
+  floorY: () => number
+}
+
+export type Measure = { a: THREE.Vector3; b: THREE.Vector3 }
 
 /** Index payloads: segmented objects (point cloud) as is, scene-graph objects (voxel model) offset. */
 export const SCENE_BASE = 1 << 24
@@ -44,6 +56,21 @@ export type ViewerProps = {
   renderMode: RenderMode
   /** frame this box (search results, answers); `n` changes for each request */
   flyTo?: { box: THREE.Box3; n: number } | null
+  /** section box (crop to selection), world space; combined with the height section */
+  crop?: THREE.Box3 | null
+  /** what-if layout box: green when it fits, red when it clashes */
+  layoutBox?: { box: THREE.Box3; ok: boolean } | null
+  /** a guided route on the floor */
+  route?: THREE.Vector3[] | null
+  /** a left click on the model while placing something (consumes the click) */
+  onPlace?: ((hit: RayHit | null) => void) | null
+  onApi?: (api: ViewerApi | null) => void
+  /** Point tool pins (exact voxels), drawn with their names */
+  pins?: { name: string; p: THREE.Vector3 }[]
+  onPoint?: (hit: RayHit) => void
+  onClearPins?: () => void
+  /** the model under the cursor (not while dragging), for the coordinate readout */
+  onHover?: (hit: RayHit | null) => void
   /** selected segmented object (point cloud) */
   selectedSeg: number | null
   /** selected scene objects (voxel model) */
@@ -105,6 +132,7 @@ type WorldProps = ViewerProps & {
   ctlRef: React.RefObject<NavigationController | null>
   readout: React.RefObject<HTMLDivElement | null>
   pivotDot: React.RefObject<HTMLDivElement | null>
+  labels: React.RefObject<HTMLDivElement | null>
 }
 
 function World(props: WorldProps) {
@@ -122,7 +150,7 @@ function World(props: WorldProps) {
   }, [gl, invalidate])
   const idleTimer = useRef<number>(0)
   const lighting = useRef<Lighting | null>(null)
-  const sectionRange = useRef<[number, number] | null>(null)
+  const sectionRange = useRef<{ y: [number, number] | null; box: THREE.Box3 | null }>({ y: null, box: null })
 
   // ------------------------------------------------------------ controller
   useEffect(() => {
@@ -142,8 +170,33 @@ function World(props: WorldProps) {
         idleTimer.current = window.setTimeout(() => invalidate(), IDLE_MS + 30)
       },
     })
+    ctl.hooks.onClickPoint = (hit) => {
+      const place = live.current.onPlace
+      if (!place) return false
+      place(hit)
+      return true
+    }
     props.ctlRef.current = ctl
     props.onController(ctl)
+    props.onApi?.({
+      ctl,
+      index: () => ctl.index,
+      floorY: () => {
+        const p = camera.position
+        return ctl.index?.floorBelow(p.x, p.y, p.z, 500, 0.15) ?? ctl.bounds.min.y
+      },
+      capture: (maxW = 768) => {
+        // draw now and copy at once: the WebGL buffer is not kept after the frame is shown
+        gl.render(scene, camera)
+        const src = gl.domElement
+        const k = Math.min(1, maxW / src.width)
+        const c = document.createElement('canvas')
+        c.width = Math.round(src.width * k)
+        c.height = Math.round(src.height * k)
+        c.getContext('2d')!.drawImage(src, 0, 0, c.width, c.height)
+        return new Promise((res) => c.toBlob((b) => res(b), 'image/jpeg', 0.82))
+      },
+    })
     const w = window as unknown as Record<string, unknown>
     w.__nav = {
       ctl,
@@ -196,6 +249,7 @@ function World(props: WorldProps) {
       ctl.dispose()
       props.ctlRef.current = null
       props.onController(null)
+      props.onApi?.(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, gl])
@@ -237,15 +291,31 @@ function World(props: WorldProps) {
   }, [props.flyTo])
 
   // ------------------------------------------------------------ section planes
-  const planes = useMemo(() => [new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Plane(new THREE.Vector3(0, -1, 0), 0)], [])
+  const planes = useMemo(() => [
+    new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Plane(new THREE.Vector3(0, -1, 0), 0),
+    new THREE.Plane(new THREE.Vector3(1, 0, 0), 0), new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0),
+    new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), new THREE.Plane(new THREE.Vector3(0, 0, -1), 0),
+  ], [])
+  const crop = props.crop ?? null
   useEffect(() => {
-    planes[0].constant = section.on ? -section.min : 1e9
-    planes[1].constant = section.on ? section.max : 1e9
-    if (built.index) built.index.clipY = section.on ? [section.min, section.max] : null
-    sectionRange.current = section.on ? [section.min, section.max] : null
+    // the height section and the section box combine into one clip box
+    const yMin = Math.max(section.on ? section.min : -1e9, crop ? crop.min.y : -1e9)
+    const yMax = Math.min(section.on ? section.max : 1e9, crop ? crop.max.y : 1e9)
+    planes[0].constant = -yMin
+    planes[1].constant = yMax
+    planes[2].constant = crop ? -crop.min.x : 1e9
+    planes[3].constant = crop ? crop.max.x : 1e9
+    planes[4].constant = crop ? -crop.min.z : 1e9
+    planes[5].constant = crop ? crop.max.z : 1e9
+    const yOn = section.on || !!crop
+    if (built.index) {
+      built.index.clipY = yOn ? [yMin, yMax] : null
+      built.index.clipBox = crop
+    }
+    sectionRange.current = { y: yOn ? [yMin, yMax] : null, box: crop }
     if (voxels && lighting.current) voxels.setLighting(lighting.current, sectionRange.current)
     refresh(true)
-  }, [section.on, section.min, section.max, planes, built, refresh, voxels])
+  }, [section.on, section.min, section.max, crop, planes, built, refresh, voxels])
 
   // ------------------------------------------------------------ point layer
   const layer = useMemo(() => {
@@ -379,6 +449,17 @@ function World(props: WorldProps) {
     const dt = now - lastFrame.current > 200 ? 1 / 60 : frameDt
     lastFrame.current = now
     ctl.update(dt)
+    // measurement labels follow their lines on screen
+    const lab = props.labels.current
+    if (lab) {
+      const r = gl.domElement.getBoundingClientRect()
+      const host = lab.getBoundingClientRect()
+      lab.querySelectorAll<HTMLElement>('[data-mx]').forEach((el) => {
+        const v = new THREE.Vector3(Number(el.dataset.mx), Number(el.dataset.my), Number(el.dataset.mz)).project(camera)
+        el.style.display = v.z > 1 || Math.abs(v.x) > 1.1 || Math.abs(v.y) > 1.1 ? 'none' : 'block'
+        el.style.transform = `translate(${r.left - host.left + ((v.x + 1) / 2) * r.width}px, ${r.top - host.top + ((1 - v.y) / 2) * r.height}px) translate(-50%, -50%)`
+      })
+    }
     // the white pivot dot (orbit drags, a freshly set pivot)
     const dot = props.pivotDot.current
     if (dot) {
@@ -415,6 +496,80 @@ function World(props: WorldProps) {
   return null
 }
 
+let disc: THREE.Texture | null = null
+/** a round sprite with a dark rim, shared by every overlay dot (material.dispose() leaves it alone) */
+function discTexture(): THREE.Texture {
+  if (disc) return disc
+  const c = document.createElement('canvas')
+  c.width = c.height = 64
+  const g = c.getContext('2d')!
+  g.fillStyle = 'rgba(10,16,23,0.9)'
+  g.beginPath(); g.arc(32, 32, 31, 0, Math.PI * 2); g.fill()
+  g.fillStyle = '#fff'
+  g.beginPath(); g.arc(32, 32, 24, 0, Math.PI * 2); g.fill()
+  disc = new THREE.CanvasTexture(c)
+  return disc
+}
+
+/** Measurements, the what-if layout box, the guided route and the section box outline. */
+function WorkOverlay({ measures, pending, layoutBox, route, crop, pins }: {
+  measures: Measure[]; pending: THREE.Vector3 | null; layoutBox?: { box: THREE.Box3; ok: boolean } | null
+  route?: THREE.Vector3[] | null; crop?: THREE.Box3 | null; pins?: { name: string; p: THREE.Vector3 }[]
+}) {
+  const { scene, invalidate } = useThree()
+  useEffect(() => {
+    const g = new THREE.Group()
+    g.name = 'work-overlays'
+    const line = (pts: THREE.Vector3[], color: number, dashed = false) => {
+      const geo = new THREE.BufferGeometry().setFromPoints(pts)
+      const mat = dashed ? new THREE.LineDashedMaterial({ color, dashSize: 0.25, gapSize: 0.15 }) : new THREE.LineBasicMaterial({ color })
+      const l = new THREE.Line(geo, mat)
+      if (dashed) l.computeLineDistances()
+      return l
+    }
+    // dots keep a constant size on screen (a point sprite), however near the camera they are
+    const dot = (p: THREE.Vector3, color: number, r = 0.07) => {
+      const geo = new THREE.BufferGeometry().setFromPoints([p])
+      return new THREE.Points(geo, new THREE.PointsMaterial({ color, size: Math.round(r * 140), sizeAttenuation: false, map: discTexture(), alphaTest: 0.5 }))
+    }
+    for (const m of measures) {
+      g.add(line([m.a, m.b], 0xffe27a), dot(m.a, 0xffe27a), dot(m.b, 0xffe27a))
+      // the horizontal and vertical parts, dashed
+      const corner = new THREE.Vector3(m.b.x, m.a.y, m.b.z)
+      if (Math.abs(m.b.y - m.a.y) > 0.05 && m.a.distanceTo(corner) > 0.05) g.add(line([m.a, corner, m.b], 0xb9c7d6, true))
+    }
+    if (pending) g.add(dot(pending, 0xffe27a, 0.09))
+    if (layoutBox) {
+      const color = layoutBox.ok ? 0x46c37b : 0xe0524a
+      const size = layoutBox.box.getSize(new THREE.Vector3())
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(size.x, size.y, size.z), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.22, depthWrite: false }))
+      mesh.position.copy(layoutBox.box.getCenter(new THREE.Vector3()))
+      g.add(mesh, new THREE.Box3Helper(layoutBox.box, color))
+    }
+    if (route && route.length > 1) {
+      // a ribbon on the floor, ending in a marker
+      const pts = route.map((p) => p.clone().setY(p.y + 0.02))
+      g.add(line(pts, 0x5fd3ff))
+      const ribbon = new THREE.Mesh(
+        new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.05), Math.max(8, pts.length * 12), 0.06, 6, false),
+        new THREE.MeshBasicMaterial({ color: 0x5fd3ff, transparent: true, opacity: 0.85 }),
+      )
+      g.add(ribbon, dot(pts[pts.length - 1], 0x5fd3ff, 0.16))
+    }
+    if (crop) g.add(new THREE.Box3Helper(crop, 0xb9c7d6))
+    // pins: a dot and a short stem, so the exact point reads against the voxels
+    for (const pin of pins ?? []) g.add(dot(pin.p, 0xff7ad9, 0.06), line([pin.p, pin.p.clone().add(new THREE.Vector3(0, 0.6, 0))], 0xff7ad9))
+    g.traverse((o) => { o.renderOrder = 6; const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m) { m.depthTest = false; m.transparent = true } })
+    scene.add(g)
+    invalidate()
+    return () => {
+      scene.remove(g)
+      g.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
+    }
+  }, [measures, pending, layoutBox, route, crop, pins, scene, invalidate])
+  return null
+}
+
 function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; highlight: THREE.Box3[]; markers: THREE.Vector3[] }) {
   const { scene, invalidate } = useThree()
   useEffect(() => {
@@ -442,10 +597,18 @@ export function SceneViewer(props: ViewerProps) {
   const ctlRef = useRef<NavigationController | null>(null)
   const readout = useRef<HTMLDivElement>(null)
   const pivotDot = useRef<HTMLDivElement>(null)
+  const labels = useRef<HTMLDivElement>(null)
+  const [measures, setMeasures] = useState<Measure[]>([])
+  const [pending, setPending] = useState<THREE.Vector3 | null>(null)
+  const pendingRef = useRef<THREE.Vector3 | null>(null)
+  const [following, setFollowing] = useState(false)
   const [ctl, setCtl] = useState<NavigationController | null>(null)
   const [tool, setTool] = useState<Tool>('orbit')
   const [settings, setSettings] = useState<NavSettings | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const liveProps = useRef(props)
+  liveProps.current = props
+  const hoverFrame = useRef(0)
 
   const built = useMemo(
     () => buildIndex(props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel),
@@ -465,9 +628,23 @@ export function SceneViewer(props: ViewerProps) {
     const prevTool = c.hooks.onToolChange
     const prevChange = c.hooks.onChange
     let last = c.settings
-    c.hooks.onToolChange = (t) => { prevTool?.(t); setTool(t) }
+    c.hooks.onToolChange = (t) => {
+      prevTool?.(t)
+      setTool(t)
+      if (t !== 'measure') { pendingRef.current = null; setPending(null) }
+    }
+    // Measure: the first click starts a dimension, the second finishes it
+    c.hooks.onMeasure = (hit) => {
+      const p = pendingRef.current
+      if (!p) { pendingRef.current = hit.point.clone(); setPending(pendingRef.current); return }
+      setMeasures((ms) => [...ms, { a: p, b: hit.point.clone() }])
+      pendingRef.current = null
+      setPending(null)
+    }
+    c.hooks.onPoint = (hit) => liveProps.current.onPoint?.(hit)
     c.hooks.onChange = () => {
       prevChange?.()
+      setFollowing(c.following)
       if (c.settings !== last) {
         last = c.settings
         setSettings(c.settings)
@@ -481,7 +658,17 @@ export function SceneViewer(props: ViewerProps) {
 
   const empty = !props.cloud && !props.voxels
   return (
-    <div className={`viewer tool-${tool} scheme-${settings?.mouseScheme ?? 'navisworks'}`}>
+    <div className={`viewer tool-${tool} scheme-${settings?.mouseScheme ?? 'navisworks'}`}
+      onPointerMove={(e) => {
+        if (!liveProps.current.onHover || e.buttons) return
+        const x = e.clientX, y = e.clientY
+        cancelAnimationFrame(hoverFrame.current)
+        hoverFrame.current = requestAnimationFrame(() => {
+          const c = ctlRef.current
+          if (c && (e.target as HTMLElement).tagName === 'CANVAS') liveProps.current.onHover?.(c.pick(x, y))
+        })
+      }}
+      onPointerLeave={() => { cancelAnimationFrame(hoverFrame.current); liveProps.current.onHover?.(null) }}>
       <Canvas
         shadows
         frameloop="demand"
@@ -496,15 +683,36 @@ export function SceneViewer(props: ViewerProps) {
           gl.shadowMap.autoUpdate = false // redrawn on scene changes only (see refresh)
         }}
       >
-        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} />
+        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
+        <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} />
       </Canvas>
       {empty ? null : (
         <>
           <ViewCube ctl={ctl} />
           <NavToolbar ctl={ctl} tool={tool} settingsOpen={settingsOpen} onOpenSettings={() => setSettingsOpen((v) => !v)} />
           {settingsOpen && settings ? <NavSettingsPanel ctl={ctl} settings={settings} onClose={() => setSettingsOpen(false)} /> : null}
-          {settings ? <NavHud ctl={ctl} tool={tool} settings={settings} /> : null}
+          {settings ? (
+            <NavHud ctl={ctl} tool={tool} settings={settings} following={following}
+              points={{ count: props.pins?.length ?? 0, onClear: () => props.onClearPins?.() }}
+              measure={{ count: measures.length, pending: !!pending, onClear: () => { setMeasures([]); pendingRef.current = null; setPending(null) } }} />
+          ) : null}
+          <div className="measure-labels" ref={labels}>
+            {(props.pins ?? []).map((pin) => (
+              <div key={pin.name} className="measure-label pin-label" data-mx={pin.p.x} data-my={pin.p.y + 0.7} data-mz={pin.p.z}><strong>{pin.name}</strong></div>
+            ))}
+            {measures.map((m, k) => {
+              const mid = m.a.clone().add(m.b).multiplyScalar(0.5)
+              const dy = Math.abs(m.b.y - m.a.y)
+              const dh = Math.hypot(m.b.x - m.a.x, m.b.z - m.a.z)
+              return (
+                <div key={k} className="measure-label" data-mx={mid.x} data-my={mid.y} data-mz={mid.z}>
+                  <strong>{ftIn(m.a.distanceTo(m.b))}</strong>
+                  {dy > 0.05 && dh > 0.05 ? <small>↔ {ftIn(dh)} · ↕ {ftIn(dy)}</small> : null}
+                </div>
+              )
+            })}
+          </div>
           <div className="viewer-readout" ref={readout} />
           <div className="pivot-dot" ref={pivotDot} aria-hidden="true" />
         </>

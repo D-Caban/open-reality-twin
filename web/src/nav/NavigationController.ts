@@ -12,7 +12,7 @@ import type { RayHit, SpatialIndex } from './SpatialIndex'
 
 export type Tool =
   | 'select' | 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'zoomWindow'
-  | 'walk' | 'fly' | 'lookAround' | 'lookAt'
+  | 'walk' | 'fly' | 'lookAround' | 'lookAt' | 'measure' | 'point'
 
 export const FIRST_PERSON: Tool[] = ['walk', 'fly', 'lookAround']
 
@@ -95,7 +95,7 @@ export const DEFAULT_SETTINGS: NavSettings = {
 /** Tool shortcuts (digits are free in every mode: WASD / QE / arrows drive walk and fly). */
 export const TOOL_KEYS: Record<Tool, string> = {
   select: '1', orbit: '2', freeOrbit: '3', pan: '4', zoom: '5', zoomWindow: '6',
-  walk: '7', fly: '8', lookAround: '9', lookAt: '0',
+  walk: '7', fly: '8', lookAround: '9', lookAt: '0', measure: 'm', point: 'p',
 }
 
 export type NavHooks = {
@@ -108,6 +108,12 @@ export type NavHooks = {
   onToolChange?: (tool: Tool) => void
   /** camera, pivot or tool changed (for HUD / ViewCube) */
   onChange?: () => void
+  /** Measure tool: a point was clicked on the model */
+  onMeasure?: (hit: RayHit) => void
+  /** Point tool: pin the exact voxel under the click */
+  onPoint?: (hit: RayHit) => void
+  /** any plain left click, before the tool sees it; return true to consume it (placing things) */
+  onClickPoint?: (hit: RayHit | null, mods: { shift: boolean; ctrl: boolean }) => boolean
 }
 
 type Drag = {
@@ -267,6 +273,63 @@ export class NavigationController {
     return Math.min(Math.max(d / 12, 2), 60)
   }
 
+  // ------------------------------------------------------------------ follow a route (guided walk)
+  private path: { pts: THREE.Vector3[]; seg: number; along: number } | null = null
+
+  get following() {
+    return !!this.path
+  }
+
+  /** Walk a floor route (points on the floor): stand at its start, then follow it at walk pace. */
+  followPath(pts: THREE.Vector3[]) {
+    if (pts.length < 2) return
+    this.cancelDrag(false)
+    if (this.tool !== 'walk') {
+      if (document.pointerLockElement === this.dom) document.exitPointerLock()
+      this.tool = 'walk'
+      this.hooks.onToolChange?.('walk')
+    }
+    const eye = this.settings.eyeHeight - 0.06
+    const start = pts[0].clone().setY(pts[0].y + eye)
+    const ahead = pts[1].clone().setY(start.y)
+    const m = new THREE.Matrix4().lookAt(start, ahead, Y)
+    this.animateTo(start, new THREE.Quaternion().setFromRotationMatrix(m), Y)
+    this.path = { pts: pts.map((p) => p.clone()), seg: 0, along: 0 }
+    this.changed()
+  }
+
+  stopPath() {
+    this.path = null
+    this.changed()
+  }
+
+  private stepPath(dt: number): boolean {
+    const P = this.path!
+    const c = this.camera
+    let left = this.settings.walkSpeed * 1.4 * dt
+    while (left > 0 && P.seg < P.pts.length - 1) {
+      const a = P.pts[P.seg], b = P.pts[P.seg + 1]
+      const len = a.distanceTo(b)
+      const take = Math.min(left, len - P.along)
+      P.along += take
+      left -= take
+      if (P.along >= len - 1e-6) { P.seg++; P.along = 0 }
+    }
+    if (P.seg >= P.pts.length - 1) {
+      this.path = null
+      return true
+    }
+    const a = P.pts[P.seg], b = P.pts[P.seg + 1]
+    const p = a.clone().lerp(b, P.along / a.distanceTo(b))
+    c.position.set(p.x, p.y + this.settings.eyeHeight - 0.06, p.z)
+    // look along the route, a little ahead, turning smoothly
+    const dir = b.clone().sub(a).setY(0).normalize()
+    const m = new THREE.Matrix4().lookAt(c.position, c.position.clone().add(dir), Y)
+    c.quaternion.slerp(new THREE.Quaternion().setFromRotationMatrix(m), Math.min(1, dt * 5))
+    c.up.copy(Y)
+    return true
+  }
+
   getState() {
     const c = this.camera
     return {
@@ -277,6 +340,7 @@ export class NavigationController {
       up: c.up.toArray(),
       pivot: this.pivot.toArray(),
       animating: !!this.anim,
+      following: !!this.path,
       settings: { ...this.settings },
     }
   }
@@ -366,8 +430,8 @@ export class NavigationController {
   }
 
   // ------------------------------------------------------------------ framing and transitions
-  animateTo(pos: THREE.Vector3, quat: THREE.Quaternion, up: THREE.Vector3 = Y, done?: () => void) {
-    const ms = this.settings.transitionMs
+  animateTo(pos: THREE.Vector3, quat: THREE.Quaternion, up: THREE.Vector3 = Y, done?: () => void, msOverride?: number) {
+    const ms = msOverride ?? this.settings.transitionMs
     if (ms <= 0) {
       this.camera.position.copy(pos)
       this.camera.quaternion.copy(quat)
@@ -535,6 +599,7 @@ export class NavigationController {
   private onPointerDown(e: PointerEvent) {
     this.dom.focus({ preventScroll: true })
     if (this.anim) this.anim = null
+    if (this.path) this.path = null // grabbing the mouse takes over from a guided walk
     const hit = this.pick(e.clientX, e.clientY)
     const depth = hit ? hit.distance : this.focusDistance()
     let mode: Drag['mode'] = 'none'
@@ -553,7 +618,7 @@ export class NavigationController {
       mode = firstPerson ? 'look' : revizto ? 'pan' : 'orbit'
     } else if (e.button === 0) {
       mode = ({ select: 'none', orbit: 'orbit', freeOrbit: 'freeOrbit', pan: 'pan', zoom: 'zoom', zoomWindow: 'window',
-        walk: 'look', fly: 'look', lookAround: 'look', lookAt: 'none' } as const)[t]
+        walk: 'look', fly: 'look', lookAround: 'look', lookAt: 'none', measure: 'none', point: 'none' } as const)[t]
       if (drives) mode = 'drive'
       if (revizto && (t === 'select' || t === 'orbit')) {
         // Revizto: drag orbits around the point under the cursor, a click selects
@@ -651,6 +716,7 @@ export class NavigationController {
     // a click (no drag)
     const hit = this.pick(e.clientX, e.clientY)
     const mods = { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }
+    if (this.hooks.onClickPoint?.(hit, mods)) return
     if (mods.ctrl && hit) return this.setPivot(hit.point) // Ctrl+click: pivot, any tool
     if (d.clickSelects) {
       this.hooks.onSelect?.(hit, mods)
@@ -669,6 +735,12 @@ export class NavigationController {
         break
       case 'lookAt':
         if (hit) this.lookAtPoint(hit.point)
+        break
+      case 'measure':
+        if (hit) this.hooks.onMeasure?.(hit)
+        break
+      case 'point':
+        if (hit) this.hooks.onPoint?.(hit)
         break
       case 'walk':
       case 'fly':
@@ -770,11 +842,14 @@ export class NavigationController {
 
   private onKeyDown(e: KeyboardEvent) {
     if (isTyping(e.target)) return
+    // Escape stops a guided walk wherever the focus is (e.g. still on the Walk it button)
+    if (e.code === 'Escape' && this.path) { this.path = null; this.changed(); return }
     const inViewer = document.activeElement === this.dom || this.dom.contains(document.activeElement) ||
       document.activeElement === document.body || document.pointerLockElement === this.dom
     if (!inViewer) return
     if (e.code === 'Escape') {
       if (this.drag) return this.cancelDrag(true)
+      if (this.path) { this.path = null; this.changed(); return }
       if (this.anim) { this.anim = null; return }
       if (this.tool !== 'orbit' && this.tool !== 'select') return this.exitToOrbit()
       return
@@ -797,6 +872,7 @@ export class NavigationController {
     }
     if (['walk', 'fly'].includes(this.tool) && /^(Key[WASDQEC]|Arrow|Space|Shift)/.test(e.code)) {
       if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault()
+      if (this.path && e.code !== 'ShiftLeft' && e.code !== 'ShiftRight') this.path = null // taking over
       this.keys.add(e.code)
       this.changed() // wake the render loop
     }
@@ -867,6 +943,11 @@ export class NavigationController {
       z.amount -= part
       if (Math.abs(z.amount) < 1e-4) this.zoomQueue = null
       moved = true
+    }
+    if (!this.anim && this.path) {
+      moved = this.stepPath(Math.min(frameDt, 0.25)) || moved
+      if (moved) this.changed()
+      return
     }
     // walk / fly move only once a transition has landed (both write the camera position)
     if (!this.anim && this.drag?.mode === 'drive') moved = this.turnByDrive(Math.min(frameDt, 0.25)) || moved

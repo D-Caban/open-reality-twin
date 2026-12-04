@@ -116,6 +116,8 @@ Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787` (a build served 
 | Fly | `8` | WASD / arrows, Q / E down / up, drag to look, Shift boost; no collision unless turned on |
 | Look Around | `9` | turn in place; Backspace returns to the starting view |
 | Look At | `0` | click a point: the camera turns to face it and it becomes the pivot |
+| Measure | `M` | click two points: the distance in feet and inches, with its horizontal (↔) and vertical (↕) parts |
+| Point | `P` | click to pin the exact voxel under the cursor (X, Y, Z in feet with Z from the floor, its grid cell and layer, its object) |
 
 **Mouse controls** (gear → Mouse controls; saved in the browser):
 
@@ -173,6 +175,43 @@ python tests/navigation_acceptance.py
 
 Not supported yet: 360° imagery; meshes are sampled to points by the API rather than drawn as meshes.
 
+## Working with the model
+
+Everything lives in the translucent keys on the left and the prompt bar at the bottom.
+
+| Where | What it does |
+|---|---|
+| Prompt bar | Ask in plain language, or search: ids (`R2`), classes, systems, sizes, and filters such as `class:rack AND conf<80`, `system:FP1 OR class:duct`, `height>20`, `material:steel`, `reviewed:no` |
+| Prompt bar · eye | **Include the 3-D view**: Claude also sees a picture of your current view |
+| Prompt bar · answers | Each answer shows its plan (the tools it called) and a **verify** line: every figure in Claude's answer is checked against the tool results, and ids that are not in the model are flagged |
+| "What am I looking at?" | Answered from the view itself: a grid of rays through the image finds the voxels and objects behind each patch, listed with their position on screen, share of the view and distance |
+| "Take me to R2" / "nearest exit" | A walkable route on the floor (A* over body-sized cells), with **Walk it** to follow it in first person; the wheelchair toggle plans a wider, step-free route |
+| "Will a 10 x 8 x 12 ft crate fit…?" / **Layout check** | A what-if box on the floor, checked against the scan: clashes (green / red) and headroom; place it with a click, find space, rotate |
+| "What is at 40, 22, 12?" / "What is above P1?" / **Points** | The exact voxel at a point: occupied or not and by what, cell and layer, height above the surface below, clear height above, objects within 5 ft. Type X, Y, Z to pin a point |
+| Layer slider (right edge) | Step through the voxel layers like a slicer preview: layer number and height on each handle, arrow keys move one layer (Shift: ten) |
+| Coordinate readout (bottom left) | X, Y, Z of the voxel under the cursor, its cell and layer, and its object |
+| **Saved views** | Save viewpoints, go back to them with a smooth transition, play them as a flythrough |
+| **Selection** | Facts in feet and inches; correct the class or confirm it; material, condition, notes; estimated mass and friction; crop to selection (a section box, also in ray-marched mode); route here |
+| **Objects** · Review labels | Least confident first; corrections and reviews are kept per file in the browser and export as JSON or Markdown for training |
+| **Objects** · MuJoCo scene | A sim-ready MJCF file: every object as a box with its material, friction and estimated mass; pallets, loads and forklifts as free bodies |
+
+Claude in the page gets the same abilities as tools (`whats_in_view`, `route_to`, `check_fit`, `point_info`) beside the
+VoxelMind geometry tools, and the current view (camera and visible objects, smallest first) and your pins in its context.
+
+Ideas taken from, with thanks (this project is not affiliated with any of them):
+
+- **Pts3D-LLM** ([arXiv 2506.05689](https://arxiv.org/abs/2506.05689)): grounding language in 3-D by fusing image patches with
+  the 3-D points behind them; here, rays through the view's patches to voxels and objects, and the view image sent with it.
+- **Florent Poux, 3D Spatial Intelligence** ([learngeodata.eu](https://learngeodata.eu/3d-spatial-intelligence-education-mba/)) and the
+  NEURONES 3D demos (Ask the Cloud, Label a Scan, Physics for Robots, Evacuation, Accessibility): an intent → plan → execute →
+  verify agent loop with measured answers and evidence, query filters, human-in-the-loop labelling, materials and mass for
+  simulation, exit routes and wheelchair access.
+- **Prevu3D** ([prevu3d.com](https://www.prevu3d.com)): reality-twin operations such as layout planning against the as-built
+  scan and guided navigation to equipment.
+- **XGRIDS Lixel CyberColor** ([xgrids.com/us/lcc](https://www.xgrids.com/us/lcc)): measuring, saved views and flythroughs, and
+  cropping large captures.
+- **Bambu Studio** (Bambu Lab's slicer): the layer slider of its preview and exact coordinate entry, applied to voxel layers and points.
+
 ## Demo data
 
 - Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan); rebuild with
@@ -193,7 +232,7 @@ Not supported yet: 360° imagery; meshes are sampled to points by the API rather
 
 ## Disclaimer
 
-This project is an independent open-source experiment. Prevu3D® and related product names are trademarks of their respective owners. Capability ideas were taken from **public documentation only**.
+This project is an independent open-source experiment. Prevu3D®, XGRIDS, Lixel, NEURONES 3D, Bambu Lab, Bambu Studio, Navisworks, Revizto and MuJoCo are trademarks of their respective owners. Capability ideas were taken from **public documentation only**; no code was copied.
 
 ## License
 

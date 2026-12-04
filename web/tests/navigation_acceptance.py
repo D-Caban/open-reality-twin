@@ -537,7 +537,7 @@ def t_dblclick(pg):
 def t_toolbar(pg):
     btns = pg.locator(".nav-toolbar .nav-tool")
     names = pg.eval_on_selector_all(".nav-toolbar .nav-tool", "els => els.map(e => e.getAttribute('aria-label'))")
-    assert len([n for n in names if n and not n.startswith("Navigation settings")]) == 11, names
+    assert len([n for n in names if n and not n.startswith("Navigation settings")]) == 13, names
     assert all(pg.eval_on_selector_all(".nav-toolbar .nav-tool", "els => els.map(e => !!e.querySelector('svg path, svg g'))"))
     pg.locator('[data-tool="pan"]').hover()
     tip = pg.locator(".nav-tip").inner_text()
@@ -721,7 +721,7 @@ def t_ask(pg):
     chip = pg.locator(".sel-chip").inner_text()
     assert "M144" in chip, chip
     pg.locator('.sel-chip button[aria-label="Clear selection"]').click()
-    pg.locator('.ask-icon').click()  # fold the answers away for the next tests
+    pg.locator('.ask-icon[aria-label="Hide answers"]').click()  # fold the answers away for the next tests
     return f"search 'FP1' -> {first.splitlines()[0]}; answer: {answer[:80]} ({meta})"
 
 
@@ -761,10 +761,207 @@ def t_large(pg):
     return json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()})
 
 
+def ask(pg, q, timeout=20000):
+    """Ask in the prompt bar; returns (answer, footer lines)."""
+    if pg.locator('.ask-icon[aria-label="Show answers"]').count():
+        pg.locator('.ask-icon[aria-label="Show answers"]').click()
+    n = pg.locator(".thread li").count()
+    bar = pg.locator("#ask-input")
+    bar.click()
+    bar.fill(q)
+    pg.keyboard.press("Enter")
+    pg.wait_for_function("(n) => document.querySelectorAll('.thread li').length > n && document.querySelectorAll('.thread li')[n].querySelector('.t-a small')", arg=n, timeout=timeout)
+    li = pg.locator(".thread li").nth(n)
+    return li.locator(".t-a p").inner_text(), li.locator(".t-a small").all_inner_texts()
+
+
+@check("Measure: two clicks give a distance in feet and inches, with its horizontal and vertical parts")
+def t_measure(pg):
+    pose(pg, *INSIDE)
+    set_tool(pg, "m")
+    assert state(pg)["tool"] == "measure"
+    x, y = centre(pg)
+    b = canvas_box(pg)
+    pg.mouse.click(x - b["width"] * 0.2, y + b["height"] * 0.3)
+    pg.mouse.click(x + b["width"] * 0.15, y - b["height"] * 0.1)
+    pg.wait_for_timeout(300)
+    labels = pg.locator(".measure-label:not(.pin-label)").all_inner_texts()
+    assert len(labels) == 1 and "′" in labels[0], labels
+    pg.locator(".nav-hud .chip").click()  # Clear
+    assert pg.locator(".measure-label:not(.pin-label)").count() == 0
+    pg.keyboard.press("Escape")
+    return labels[0].replace("\n", " ")
+
+
+@check("Point tool and Points panel: exact voxel (X, Y, Z ft, cell, layer); typed coordinates; asked about by name")
+def t_points(pg):
+    pose(pg, *INSIDE)
+    x, y = centre(pg)
+    pg.mouse.move(x, y + 40)
+    pg.wait_for_timeout(400)
+    probe = pg.locator(".probe-hud").inner_text()
+    assert "X " in probe and "layer" in probe, probe
+    set_tool(pg, "p")
+    pg.mouse.click(x, y + 40)
+    pg.wait_for_timeout(300)
+    open_panel(pg, "points")
+    pins = pg.locator(".pins-list li").all_inner_texts()
+    assert len(pins) == 1 and "layer" in pins[0] and "P1" in pins[0], pins
+    pg.locator('input[aria-label="X in feet"]').fill("40")
+    pg.locator('input[aria-label="Y in feet"]').fill("40")
+    pg.locator('input[aria-label="Z in feet"]').fill("10")
+    pg.locator(".pop button[type=submit]").click()
+    pg.wait_for_timeout(300)
+    assert pg.locator(".pins-list li").count() == 2
+    pg.keyboard.press("Escape")
+    close_panels(pg)
+    answer, _ = ask(pg, "What is at P2?")
+    assert "P2" in answer and "layer" in answer and "clear above" in answer.lower() or "Nothing above" in answer, answer
+    a3, _ = ask(pg, "what is at point 20, 30, 0.5")
+    assert "x 20" in a3, a3
+    open_panel(pg, "points")
+    for _ in range(3):
+        pg.locator(".pins-list .view-del").first.click()
+    close_panels(pg)
+    return f"{probe.splitlines()[0]} | {pins[0].splitlines()[0]} | {answer[:110]}"
+
+
+@check("Layer slider steps through the voxel layers (section by layer, number and height shown)")
+def t_layers(pg):
+    hi = pg.locator('.layer-handle.hi')
+    n0 = int(hi.get_attribute("aria-valuenow"))
+    hi.focus()
+    for _ in range(4):
+        pg.keyboard.press("Shift+ArrowDown")
+    pg.keyboard.press("ArrowDown")
+    n1 = int(hi.get_attribute("aria-valuenow"))
+    clip = pg.evaluate("() => window.__nav.ctl.index.clipY")
+    assert n1 == n0 - 41 and clip, (n0, n1, clip)
+    tag = hi.get_attribute("aria-valuetext")
+    pg.locator(".layer-all").click()
+    assert pg.evaluate("() => window.__nav.ctl.index.clipY") is None
+    return f"{n0} layers; top handle -> {tag}"
+
+
+@check("Guided route: 'take me to the nearest exit' draws a floor route; Walk it follows it in first person")
+def t_route(pg):
+    pose(pg, *INSIDE)
+    answer, _ = ask(pg, "Take me to the nearest exit")
+    assert answer.startswith("Route to door"), answer
+    chip = pg.locator(".route-chip").inner_text()
+    settle(pg)
+    p0 = state(pg)["position"]
+    pg.locator(".route-chip button", has_text="Walk it").click()
+    pg.wait_for_function("() => window.__nav.state().following", timeout=5000)
+    pg.wait_for_timeout(2500)
+    moved = dist(p0, state(pg)["position"])
+    assert moved > 1, moved
+    pg.keyboard.press("Escape")
+    pg.wait_for_function("() => !window.__nav.state().following", timeout=3000)
+    pg.locator('.route-chip button[aria-label="Clear route"]').click()
+    set_tool(pg, "2")
+    return f"{answer[:90]} | moved {moved:.1f} m"
+
+
+@check("Layout check: a what-if box on open floor, checked for clashes and headroom")
+def t_fitcheck(pg):
+    answer, _ = ask(pg, "Will a 10 x 8 x 12 ft crate fit on open floor?")
+    assert "fits" in answer and ("headroom" in answer or "nothing above" in answer), answer
+    open_panel(pg, "layout")
+    res = pg.locator(".fit-result").inner_text()
+    assert "Fits" in res, res
+    pg.locator('input[aria-label="Height in feet"]').fill("40")
+    pg.wait_for_timeout(200)
+    res2 = pg.locator(".fit-result").inner_text()
+    assert "clash" in res2, res2
+    pg.locator(".pop button", has_text="Clear").click()
+    close_panels(pg)
+    return f"{answer[:100]} | 40 ft tall: {res2.splitlines()[0]}"
+
+
+@check("View grounding: 'what am I looking at' names the objects in view, without moving the camera")
+def t_view(pg):
+    pose(pg, *INSIDE)
+    p0 = state(pg)["position"]
+    answer, meta = ask(pg, "What am I looking at?")
+    assert answer.startswith("In view") and "%" in answer, answer
+    assert dist(p0, state(pg)["position"]) < 0.01
+    return answer[:120]
+
+
+@check("Saved views: save, move away, go back; a flythrough plays them in order")
+def t_views(pg):
+    pose(pg, *INSIDE)
+    open_panel(pg, "views")
+    pg.locator(".pop button", has_text="Save this view").click()
+    p0 = state(pg)["position"]
+    pose(pg, *OVERVIEW)
+    pg.locator(".pop button", has_text="Save this view").click()
+    pg.locator(".views-list .view-go").first.click()
+    settle(pg)
+    back = dist(p0, state(pg)["position"])
+    assert back < 0.05, back
+    pg.locator(".pop button", has_text="Play tour").click()
+    pg.wait_for_timeout(500)
+    assert pg.locator(".pop button", has_text="Stop tour").count() == 1
+    pg.locator(".pop button", has_text="Stop tour").click()
+    for _ in range(2):
+        pg.locator(".views-list .view-del").first.click()
+    close_panels(pg)
+    return f"returned within {back * 100:.1f} cm"
+
+
+@check("Labels: filter query, relabel with review, crop to selection, exports (JSON and a MuJoCo scene)")
+def t_labels(pg):
+    bar = pg.locator("#ask-input")
+    bar.click()
+    bar.fill("class:rack AND conf<95")
+    pg.wait_for_timeout(200)
+    first = pg.locator(".hits li button").first.inner_text()
+    assert first.startswith("4 matches"), first
+    bar.fill("R2")
+    pg.wait_for_timeout(150)
+    pg.locator(".hits li button").first.dispatch_event("mousedown")
+    settle(pg)
+    open_panel(pg, "info")
+    pg.locator(".label-edit select").first.select_option("equipment")
+    pg.wait_for_timeout(300)
+    cls = pg.evaluate("() => window.__nav.ctl.hooks.selectionBounds() && document.querySelector('.label-edit select').value")
+    assert cls == "equipment", cls
+    pg.locator(".pop button", has_text="Crop to selection").click()
+    assert pg.evaluate("() => !!window.__nav.ctl.index.clipBox")
+    pg.locator(".pop button", has_text="Clear crop").click()
+    assert not pg.evaluate("() => !!window.__nav.ctl.index.clipBox")
+    open_panel(pg, "objects")
+    foot = pg.locator(".label-foot span").inner_text()
+    assert foot.startswith("1 corrected"), foot
+    with pg.expect_download() as dl:
+        pg.locator(".label-foot button", has_text="MuJoCo scene").click()
+    import xml.etree.ElementTree as ET
+    root = ET.parse(dl.value.path()).getroot()
+    bodies = root.findall(".//body")
+    geoms = root.findall(".//geom")
+    assert root.tag == "mujoco" and len(bodies) >= 10 and all(b.find("freejoint") is not None for b in bodies), len(bodies)
+    with pg.expect_download() as dl2:
+        pg.locator(".label-foot button", has_text="Labels JSON").click()
+    data = json.load(open(dl2.value.path()))
+    r2 = next(o for o in data["objects"] if o["id"] == "R2")
+    assert r2["class"] == "equipment" and r2["corrected_from"] == "rack", r2
+    # put it back
+    open_panel(pg, "info")
+    pg.locator(".label-edit select").first.select_option("rack")
+    pg.locator(".pop button", has_text="Reviewed").click()
+    open_panel(pg, "objects")
+    assert pg.locator(".label-foot span").inner_text().startswith("0 corrected")
+    close_panels(pg)
+    pg.locator('.sel-chip button[aria-label="Clear selection"]').click()
+    return f"filter -> {first.splitlines()[0]}; MJCF {len(geoms)} geoms, {len(bodies)} free bodies; R2 exported as {r2['class']} (was {r2['corrected_from']})"
+
+
 def main() -> int:
     with sync_playwright() as pw:
         b = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
-        pg = b.new_page(viewport={"width": 1180, "height": 720})
+        pg = b.new_page(viewport={"width": 1180, "height": 720}, accept_downloads=True)
         errors: list[str] = []
         pg.on("pageerror", lambda e: errors.append(str(e)))
         t0 = time.time()
@@ -778,7 +975,8 @@ def main() -> int:
         pg.evaluate("() => window.__nav.setDrawn(false)")
         for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
                   t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick,
-                  t_walk_drive, t_revizto, t_raymarch, t_ask, t_large]:
+                  t_walk_drive, t_revizto, t_raymarch, t_ask, t_measure, t_points, t_layers, t_route, t_fitcheck, t_view,
+                  t_views, t_labels, t_large]:
             t(pg)
         b.close()
     width = max(len(n) for n, _, _ in results)

@@ -68,6 +68,18 @@ export const ICONS: Record<Tool | 'fit' | 'settings', ReactNode> = {
       <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" />
     </g>
   ),
+  measure: (
+    <g {...S}>
+      <path d="m3.5 15.5 12-12 5 5-12 12z" />
+      <path d="m7.5 11.5 2 2M10.5 8.5l1.5 1.5M13.5 5.5l2 2" />
+    </g>
+  ),
+  point: (
+    <g {...S}>
+      <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11z" />
+      <path d="M12 7.5v5M9.5 10h5" />
+    </g>
+  ),
   settings: (
     <g {...S}>
       <circle cx="12" cy="12" r="3" />
@@ -90,6 +102,8 @@ export const TOOLS: ToolInfo[] = [
   { tool: 'fly', name: 'Fly', key: TOOL_KEYS.fly, help: 'WASD / arrows · Q / E down / up · drag to look · Shift boosts' },
   { tool: 'lookAround', name: 'Look Around', key: TOOL_KEYS.lookAround, help: 'Turn your head without moving · Backspace returns to the starting view' },
   { tool: 'lookAt', name: 'Look At', key: TOOL_KEYS.lookAt, help: 'Click a point to turn toward it; it becomes the orbit pivot' },
+  { tool: 'measure', name: 'Measure', key: 'M', help: 'Click two points for the distance in feet and inches, with its horizontal and vertical parts' },
+  { tool: 'point', name: 'Point', key: 'P', help: 'Pin the exact voxel under a click (X, Y, Z in feet, its grid cell and object), or type coordinates in Points; ask about pins by name (P1)' },
 ]
 
 type BarProps = { ctl: NavigationController | null; tool: Tool; onOpenSettings: () => void; settingsOpen: boolean }
@@ -105,7 +119,7 @@ export function NavToolbar({ ctl, tool, onOpenSettings, settingsOpen }: BarProps
             key={t.tool}
             type="button"
             data-tool={t.tool}
-            className={`nav-tool${active ? ' active' : ''}${t.tool === 'fit' || t.tool === 'walk' ? ' sep' : ''}`}
+            className={`nav-tool${active ? ' active' : ''}${t.tool === 'fit' || t.tool === 'walk' || t.tool === 'measure' ? ' sep' : ''}`}
             aria-label={`${t.name} (${t.key})`}
             aria-pressed={t.tool === 'fit' ? undefined : active}
             onClick={() => (t.tool === 'fit' ? ctl?.fit() : ctl?.setTool(t.tool))}
@@ -239,11 +253,56 @@ export function NavSettingsPanel({ ctl, settings: s, onClose }: SettingsProps) {
   )
 }
 
-type HudProps = { ctl: NavigationController | null; tool: Tool; settings: NavSettings }
+type HudProps = {
+  ctl: NavigationController | null
+  tool: Tool
+  settings: NavSettings
+  measure?: { count: number; pending: boolean; onClear: () => void }
+  points?: { count: number; onClear: () => void }
+  following?: boolean
+}
 
 /** First-person HUD: what the mode does, live speed / eye height, and a visible way out to Orbit. */
-export function NavHud({ ctl, tool, settings: s }: HudProps) {
+export function NavHud({ ctl, tool, settings: s, measure, following, points }: HudProps) {
+  if (tool === 'point') {
+    return (
+      <div className="nav-hud" role="status">
+        <span className="nav-hud-mode">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">{ICONS.point}</svg>
+          Point
+        </span>
+        <span className="nav-hud-keys">Click the model to pin the exact voxel</span>
+        {points?.count ? <button type="button" className="chip" onClick={points.onClear}>Clear {points.count}</button> : null}
+        <button type="button" className="nav-hud-exit" onClick={() => ctl?.exitToOrbit()}>Done <kbd>Esc</kbd></button>
+      </div>
+    )
+  }
+  if (tool === 'measure') {
+    return (
+      <div className="nav-hud" role="status">
+        <span className="nav-hud-mode">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">{ICONS.measure}</svg>
+          Measure
+        </span>
+        <span className="nav-hud-keys">{measure?.pending ? 'Click the second point' : 'Click a point on the model, then a second'}</span>
+        {measure?.count ? <button type="button" className="chip" onClick={measure.onClear}>Clear {measure.count}</button> : null}
+        <button type="button" className="nav-hud-exit" onClick={() => ctl?.exitToOrbit()}>Done <kbd>Esc</kbd></button>
+      </div>
+    )
+  }
   if (tool !== 'walk' && tool !== 'fly' && tool !== 'lookAround') return null
+  if (following) {
+    return (
+      <div className="nav-hud" role="status">
+        <span className="nav-hud-mode">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">{ICONS.walk}</svg>
+          Following the route
+        </span>
+        <span className="nav-hud-keys">Any key or click takes over</span>
+        <button type="button" className="nav-hud-exit" onClick={() => ctl?.stopPath()}>Stop <kbd>Esc</kbd></button>
+      </div>
+    )
+  }
   const speed = tool === 'walk' ? s.walkSpeed : s.flySpeed > 0 ? s.flySpeed : ctl?.modelSpeed() ?? 0
   return (
     <div className="nav-hud" role="status">

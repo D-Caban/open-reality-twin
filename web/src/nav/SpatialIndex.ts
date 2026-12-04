@@ -25,8 +25,9 @@ export class SpatialIndex {
   /** a coarse level (8 x 8 x 8 cells) lets long rays skip empty space */
   private coarse = new Set<number>()
   private static readonly COARSE = 8
-  /** Section box: rays (picking, zoom) ignore cells outside this height range; collision does not. */
+  /** Section: rays (picking, zoom) ignore cells outside this height range / box; collision does not. */
   clipY: [number, number] | null = null
+  clipBox: THREE.Box3 | null = null
 
   constructor(cell: number, origin: THREE.Vector3) {
     this.cell = cell
@@ -141,6 +142,19 @@ export class SpatialIndex {
     return false
   }
 
+  /** What occupies a box: payload -> number of cells (-1 = geometry without an object: walls, floor). */
+  payloadsInBox(min: THREE.Vector3, max: THREE.Vector3): Map<number, number> {
+    const out = new Map<number, number>()
+    const [i0, j0, k0] = this.cellOf(min)
+    const [i1, j1, k1] = this.cellOf(max)
+    for (let k = k0; k <= k1; k++) for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      if (i < 0 || j < 0 || k < 0) continue
+      const p = this.cells.get(this.key(i, j, k))
+      if (p !== undefined) out.set(p, (out.get(p) ?? 0) + 1)
+    }
+    return out
+  }
+
   /** Height of the highest occupied cell top at or below `from` (looking down `maxDrop` m), or null. */
   floorBelow(x: number, from: number, z: number, maxDrop: number, radius = 0): number | null {
     const c = this.cell
@@ -188,9 +202,17 @@ export class SpatialIndex {
     const dz = d.z === 0 ? Infinity : c / Math.abs(d.z)
     let t = t0
     const clip = this.clipY
-    const jLo = clip ? Math.floor((clip[0] - this.origin.y) / c) : -Infinity
-    const jHi = clip ? Math.floor((clip[1] - this.origin.y) / c) : Infinity
-    const hitCell = (i: number, j: number, k: number) => j >= jLo && j <= jHi && this.occupiedCell(i, j, k)
+    let jLo = clip ? Math.floor((clip[0] - this.origin.y) / c) : -Infinity
+    let jHi = clip ? Math.floor((clip[1] - this.origin.y) / c) : Infinity
+    let iLo = -Infinity, iHi = Infinity, kLo = -Infinity, kHi = Infinity
+    const cb = this.clipBox
+    if (cb) {
+      iLo = Math.floor((cb.min.x - this.origin.x) / c); iHi = Math.floor((cb.max.x - this.origin.x) / c)
+      kLo = Math.floor((cb.min.z - this.origin.z) / c); kHi = Math.floor((cb.max.z - this.origin.z) / c)
+      jLo = Math.max(jLo, Math.floor((cb.min.y - this.origin.y) / c)); jHi = Math.min(jHi, Math.floor((cb.max.y - this.origin.y) / c))
+    }
+    const hitCell = (i: number, j: number, k: number) =>
+      j >= jLo && j <= jHi && i >= iLo && i <= iHi && k >= kLo && k <= kHi && this.occupiedCell(i, j, k)
     let inside = hitCell(i, j, k) && t0 === 0
     const normal = new THREE.Vector3()
     const C = SpatialIndex.COARSE
