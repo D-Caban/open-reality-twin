@@ -122,6 +122,19 @@ federated models (point cloud + voxel model in one index). The controller (`web/
 framework-free; three.js' OrbitControls / PointerLockControls were reviewed but not used, because neither has a pivot set by
 picking, zoom toward the cursor with a geometry stop, or walk collision.
 
+### Rendering performance
+
+The voxel model is drawn volumetrically (`web/src/viewer/VoxelModel.ts`): exposed faces are greedy-meshed (coplanar
+neighbours merged into one rectangle) in 64-voxel chunks that the camera culls when out of view, and each voxel's colour
+and occupancy sit in one 3-D texture. The fragment shader finds the voxel behind each pixel and computes its colour,
+ambient occlusion (from the 8 cells in front of the face) and edge lines, so colour modes and selection rewrite only the
+texture. Frames are drawn on demand (nothing is drawn while the camera is still), the sun's shadow map is redrawn only
+when the scene changes, and the pixel ratio drops while the camera moves. The readout at the top left shows fps while
+moving; `?voxels=faces` draws the old way for comparison, `?quality=low` turns off shadows and HiDPI.
+
+Sample warehouse (603k voxels): 2.12 M triangles per pass + the same again for shadows every frame → about 0.12 M
+triangles per frame (58 chunk draws, fewer when walking inside). `python tests/render_benchmark.py` measures it.
+
 Acceptance tests (headless Chromium, every tool driven with the mouse and keyboard):
 
 ```bash

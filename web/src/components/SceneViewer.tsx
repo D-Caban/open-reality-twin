@@ -22,6 +22,10 @@ export const decodePayload = (p: number): Pick =>
 
 /** ?quality=low: one device pixel per CSS pixel (software rendering, tests, weak GPUs) */
 const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('quality') === 'low'
+/** pixel ratio at rest, and while the camera moves (fewer pixels to shade, restored when it stops) */
+const BASE_DPR = LOW ? 1 : Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.75)
+const MOVING_DPR = BASE_DPR > 1.2 ? 1 : Math.max(0.6, BASE_DPR * 0.75)
+const IDLE_MS = 250
 
 export type ViewerProps = {
   cloud: PlyCloud | null
@@ -98,12 +102,19 @@ type WorldProps = ViewerProps & {
 }
 
 function World(props: WorldProps) {
-  const { camera, gl, scene } = useThree()
+  const { camera, gl, scene, invalidate, setDpr } = useThree()
   const { cloud, voxels, built, section, sky } = props
   const live = useRef(props)
   live.current = props
   const lastMove = useRef(0)
   const homeKey = useRef('')
+  // Rendering is on demand: a frame is drawn only when something changed. The sun's shadow map is
+  // drawn only when geometry, visibility or the section changes, not every frame.
+  const refresh = useCallback((shadows = false) => {
+    if (shadows) gl.shadowMap.needsUpdate = true
+    invalidate()
+  }, [gl, invalidate])
+  const idleTimer = useRef<number>(0)
 
   // ------------------------------------------------------------ controller
   useEffect(() => {
@@ -115,7 +126,13 @@ function World(props: WorldProps) {
         live.current.selectionBoxes.forEach((x) => b.union(x))
         return b.isEmpty() ? null : b
       },
-      onChange: () => { lastMove.current = performance.now() },
+      onChange: () => {
+        lastMove.current = performance.now()
+        invalidate()
+        // one more frame once the camera has stopped: full resolution and every point again
+        window.clearTimeout(idleTimer.current)
+        idleTimer.current = window.setTimeout(() => invalidate(), IDLE_MS + 30)
+      },
     })
     props.ctlRef.current = ctl
     props.onController(ctl)
@@ -126,6 +143,23 @@ function World(props: WorldProps) {
       index: () => {
         const ix = ctl.index
         return ix ? { cell: ix.cell, cells: ix.size, bounds: [ix.bounds.min.toArray(), ix.bounds.max.toArray()], buildMs: live.current.built.ms } : null
+      },
+      /** render n frames synchronously (glFinish) and report the cost of one: performance tests */
+      bench: (n = 5) => {
+        const ctx = gl.getContext()
+        const px = new Uint8Array(4)
+        // readPixels waits for the GPU (finish() alone may return early)
+        const sync = () => ctx.readPixels(0, 0, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, px)
+        gl.render(scene, camera)
+        sync()
+        const t0 = performance.now()
+        for (let i = 0; i < n; i++) {
+          if (gl.shadowMap.autoUpdate === false) gl.shadowMap.needsUpdate = false
+          gl.render(scene, camera)
+          sync()
+        }
+        const ms = (performance.now() - t0) / n
+        return { ms, triangles: gl.info.render.triangles, calls: gl.info.render.calls, pixels: gl.domElement.width * gl.domElement.height, geometryMB: gl.info.memory }
       },
       /** hide / show drawn geometry without touching navigation (software-WebGL tests) */
       setDrawn: (on: boolean) => {
@@ -182,7 +216,8 @@ function World(props: WorldProps) {
     planes[0].constant = section.on ? -section.min : 1e9
     planes[1].constant = section.on ? section.max : 1e9
     if (built.index) built.index.clipY = section.on ? [section.min, section.max] : null
-  }, [section.on, section.min, section.max, planes, built])
+    refresh(true)
+  }, [section.on, section.min, section.max, planes, built, refresh])
 
   // ------------------------------------------------------------ point layer
   const layer = useMemo(() => {
@@ -195,12 +230,13 @@ function World(props: WorldProps) {
     if (!layer) return
     layer.material.clippingPlanes = planes
     scene.add(layer.points)
+    refresh(true)
     return () => {
       scene.remove(layer.points)
       layer.dispose()
     }
-  }, [layer, scene, planes])
-  useEffect(() => { if (layer) layer.points.visible = props.showPoints }, [layer, props.showPoints])
+  }, [layer, scene, planes, refresh])
+  useEffect(() => { if (layer) { layer.points.visible = props.showPoints; refresh(true) } }, [layer, props.showPoints, refresh])
   useEffect(() => {
     if (!layer) return
     const sel = props.selectedSeg
@@ -212,7 +248,8 @@ function World(props: WorldProps) {
       layer.paint((i) => { v.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]); return hb.some((b) => b.containsPoint(v)) }, [242, 173, 76])
     } else if (sel !== null && poi) layer.paint((i) => poi[i] === sel, [90, 215, 255])
     else layer.paint(null)
-  }, [layer, cloud, props.selectedSeg, props.pointObjectIndex, props.highlightBoxes])
+    refresh()
+  }, [layer, cloud, props.selectedSeg, props.pointObjectIndex, props.highlightBoxes, refresh])
 
   // ------------------------------------------------------------ voxel model
   useEffect(() => {
@@ -220,10 +257,12 @@ function World(props: WorldProps) {
     voxels.material.clippingPlanes = planes
     voxels.material.clipShadows = true
     scene.add(voxels.mesh)
+    refresh(true)
+    ;(window as unknown as { __voxelStats?: unknown }).__voxelStats = { ...voxels.stats, volumetric: voxels.volumetric, voxels: voxels.count }
     return () => { scene.remove(voxels.mesh) }
-  }, [voxels, scene, planes])
-  useEffect(() => { if (voxels) voxels.mesh.visible = props.showModel }, [voxels, props.showModel])
-  useEffect(() => { if (voxels) voxels.edges = props.edges }, [voxels, props.edges])
+  }, [voxels, scene, planes, refresh])
+  useEffect(() => { if (voxels) { voxels.mesh.visible = props.showModel; refresh(true) } }, [voxels, props.showModel, refresh])
+  useEffect(() => { if (voxels) { voxels.edges = props.edges; refresh() } }, [voxels, props.edges, refresh])
   useEffect(() => {
     if (!voxels) return
     const hb = props.highlightBoxes
@@ -234,7 +273,8 @@ function World(props: WorldProps) {
       hl = (v) => { p.set(c[3 * v], c[3 * v + 1], c[3 * v + 2]); return hb.some((b) => b.containsPoint(p)) }
     }
     voxels.paint(props.colourMode, props.systemColour, new Set(props.selectedScene), hl)
-  }, [voxels, props.colourMode, props.systemColour, props.selectedScene, props.highlightBoxes])
+    refresh()
+  }, [voxels, props.colourMode, props.systemColour, props.selectedScene, props.highlightBoxes, refresh])
 
   // ------------------------------------------------------------ environment: sky, sun, ground
   const bounds = built.index?.bounds ?? null
@@ -271,6 +311,7 @@ function World(props: WorldProps) {
     ground.name = 'ground'
     group.add(ground)
     scene.add(group)
+    refresh(true)
     return () => {
       scene.remove(group)
       tex?.dispose()
@@ -278,38 +319,51 @@ function World(props: WorldProps) {
       ;(ground.material as THREE.Material).dispose()
       sun.shadow.map?.dispose()
     }
-  }, [bounds, sky, scene, voxels, props.shadows, gl])
+  }, [bounds, sky, scene, voxels, props.shadows, gl, refresh])
   useEffect(() => {
     // shadow receivers compile differently with shadows on / off
     if (voxels) voxels.material.needsUpdate = true
     scene.traverse((o) => { const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m && 'needsUpdate' in m) m.needsUpdate = true })
-  }, [props.shadows, voxels, scene])
+    refresh(true)
+  }, [props.shadows, voxels, scene, refresh])
 
   // ------------------------------------------------------------ per frame
   const tmp = useMemo(() => new THREE.Vector3(), [])
   const acc = useRef(0)
-  useFrame((_, dt) => {
+  const lastFrame = useRef(0)
+  const fps = useRef(0)
+  useFrame((_, frameDt) => {
     const ctl = props.ctlRef.current
     if (!ctl) return
+    // after an idle pause the clock's delta is the whole pause: treat the first frame as one frame
+    const now = performance.now()
+    const dt = now - lastFrame.current > 200 ? 1 / 60 : frameDt
+    lastFrame.current = now
     ctl.update(dt)
-    const moving = performance.now() - lastMove.current < 250
+    const moving = now - lastMove.current < IDLE_MS
     layer?.setLod(moving)
+    const want = moving ? MOVING_DPR : BASE_DPR
+    if (Math.abs(gl.getPixelRatio() - want) > 0.01) {
+      setDpr(want)
+      invalidate()
+    }
+    if (moving) fps.current = fps.current ? fps.current * 0.9 + (1 / Math.max(dt, 1e-3)) * 0.1 : 1 / Math.max(dt, 1e-3)
     acc.current += dt
     const el = props.readout.current
-    if (el && acc.current > 0.15) {
+    if (el && (acc.current > 0.15 || !moving)) {
       acc.current = 0
       const p = camera.position
       const floor = ctl.index?.floorBelow(p.x, p.y, p.z, 300, 0) ?? null
       tmp.set(0, 0, -1).applyQuaternion(camera.quaternion)
       const heading = (Math.round((Math.atan2(tmp.x, -tmp.z) * 180) / Math.PI) + 360) % 360
-      el.textContent = `${floor !== null ? `${ftIn(p.y - floor)} above floor · ` : ''}heading ${heading}°${layer && moving && layer.count > layer.points.geometry.drawRange.count ? ' · LOD' : ''}`
+      el.textContent = `${floor !== null ? `${ftIn(p.y - floor)} above floor · ` : ''}heading ${heading}°${moving && fps.current ? ` · ${Math.round(fps.current)} fps` : ''}${layer && moving && layer.count > layer.points.geometry.drawRange.count ? ' · LOD' : ''}`
     }
   })
   return null
 }
 
 function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; highlight: THREE.Box3[]; markers: THREE.Vector3[] }) {
-  const { scene } = useThree()
+  const { scene, invalidate } = useThree()
   useEffect(() => {
     const g = new THREE.Group()
     g.name = 'overlays'
@@ -322,11 +376,12 @@ function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; 
     }
     g.traverse((o) => { o.renderOrder = 5; const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m) { m.depthTest = false; m.transparent = true } })
     scene.add(g)
+    invalidate()
     return () => {
       scene.remove(g)
       g.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
     }
-  }, [boxes, highlight, markers, scene])
+  }, [boxes, highlight, markers, scene, invalidate])
   return null
 }
 
@@ -363,14 +418,16 @@ export function SceneViewer(props: ViewerProps) {
     <div className={`viewer tool-${tool}`}>
       <Canvas
         shadows
+        frameloop="demand"
         camera={{ fov: 55, position: [12, 9, 14], near: 0.03, far: 5000 }}
-        dpr={LOW ? 1 : [1, 1.75]}
+        dpr={BASE_DPR}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
         onCreated={({ gl }) => {
           gl.localClippingEnabled = true
           gl.toneMapping = THREE.ACESFilmicToneMapping
           gl.toneMappingExposure = 1.05
           gl.shadowMap.type = THREE.PCFShadowMap
+          gl.shadowMap.autoUpdate = false // redrawn on scene changes only (see refresh)
         }}
       >
         <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} />

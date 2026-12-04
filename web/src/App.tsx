@@ -94,7 +94,9 @@ export default function App() {
   )
   const scanMatrix = useMemo(() => remapMatrix(cloud?.orient ?? null), [cloud])
 
-  const voxels = useMemo(() => (voxPayload ? new VoxelModel(voxPayload, sceneMatrix) : null), [voxPayload, sceneMatrix])
+  // ?voxels=faces draws the old way (one quad per voxel face), for comparison
+  const forceFaces = useMemo(() => new URLSearchParams(window.location.search).get('voxels') === 'faces', [])
+  const voxels = useMemo(() => (voxPayload ? new VoxelModel(voxPayload, sceneMatrix, { forceFaces }) : null), [voxPayload, sceneMatrix, forceFaces])
   useEffect(() => () => voxels?.dispose(), [voxels])
 
   const sceneBoxes = useMemo(() => (sceneDoc ? sceneObjectBoxes(sceneDoc, sceneMatrix) : []), [sceneDoc, sceneMatrix])

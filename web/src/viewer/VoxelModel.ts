@@ -1,7 +1,15 @@
 /**
- * VoxelMind voxel model (seg3d `voxel_payload`): exposed faces only, per-corner ambient occlusion,
- * thin voxel edges, sRGB-packed colours. Colour modes (materials / class / MEP system) and selection
- * re-tint the same vertex buffer without re-meshing.
+ * VoxelMind voxel model (seg3d `voxel_payload`), drawn volumetrically:
+ *
+ * - geometry: greedy-meshed exposed faces (coplanar neighbours merged into one rectangle), cut into
+ *   64-voxel chunks so the camera only draws chunks in view. A wall that was 40,000 voxel faces is a
+ *   handful of quads.
+ * - appearance: every voxel's colour and occupancy live in one 3-D texture. The fragment shader finds
+ *   the voxel behind each pixel, reads its colour, and computes ambient occlusion from the eight
+ *   neighbouring cells in front of the face (smooth, per pixel) and the thin voxel edges.
+ * - colour modes and selection rewrite the texture only; the geometry never changes.
+ *
+ * Grids too large for a 3-D texture fall back to one quad per exposed face with per-vertex colour.
  */
 import * as THREE from 'three'
 import type { OrientRemap } from '../lib/orient'
@@ -99,12 +107,131 @@ export function sceneObjectBoxes(doc: SceneDoc, toWorld: THREE.Matrix4): THREE.B
 }
 
 const AO = [0.45, 0.64, 0.82, 1.0]
+/** 3-D texture budget (cells). 48 M cells = 192 MB of RGBA8; bigger grids use the per-face fallback. */
+const MAX_CELLS = 48_000_000
+const CHUNK = 64
+
 // faces: axis, sign, tangents u, w (u x w = +axis)
 const FACES: [number, number, number, number][] = [[0, 1, 1, 2], [0, -1, 1, 2], [1, 1, 2, 0], [1, -1, 2, 0], [2, 1, 0, 1], [2, -1, 0, 1]]
 
+const srgbToLin = (() => {
+  const t = new Float32Array(256)
+  for (let c = 0; c < 256; c++) { const v = c / 255; t[c] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+  return t
+})()
+const linToSrgb8 = (x: number) => Math.round(255 * Math.pow(Math.min(Math.max(x, 0), 1), 1 / 2.2))
+
+type Quads = { pos: number[]; nor: number[]; count: number }
+
+/**
+ * Greedy meshing of one chunk: for each axis and side, sweep the chunk's slices; in each slice mark the
+ * cells whose face is exposed and cover the marks with as few rectangles as possible.
+ */
+function greedyChunk(occ: Uint8Array, dims: number[], lo: number[], hi: number[], out: Quads) {
+  const [X, Y] = dims
+  const at = (i: number, j: number, k: number) => occ[(k * Y + j) * X + i]
+  const inside = (c: number[]) => c[0] >= 0 && c[1] >= 0 && c[2] >= 0 && c[0] < dims[0] && c[1] < dims[1] && c[2] < dims[2]
+  const c = [0, 0, 0], q = [0, 0, 0]
+  for (const [a, s, u, w] of FACES) {
+    const nu = hi[u] - lo[u], nw = hi[w] - lo[w]
+    const mask = new Uint8Array(nu * nw)
+    for (let d = lo[a]; d < hi[a]; d++) {
+      let any = 0
+      for (let jw = 0; jw < nw; jw++) for (let iu = 0; iu < nu; iu++) {
+        c[a] = d; c[u] = lo[u] + iu; c[w] = lo[w] + jw
+        let m = 0
+        if (at(c[0], c[1], c[2])) {
+          q[0] = c[0]; q[1] = c[1]; q[2] = c[2]; q[a] += s
+          m = inside(q) && at(q[0], q[1], q[2]) ? 0 : 1
+        }
+        mask[jw * nu + iu] = m
+        any |= m
+      }
+      if (!any) continue
+      const plane = d + (s > 0 ? 1 : 0)
+      for (let jw = 0; jw < nw; jw++) {
+        for (let iu = 0; iu < nu;) {
+          if (!mask[jw * nu + iu]) { iu++; continue }
+          let wu = 1
+          while (iu + wu < nu && mask[jw * nu + iu + wu]) wu++
+          let hw = 1
+          grow: while (jw + hw < nw) {
+            for (let k = 0; k < wu; k++) if (!mask[(jw + hw) * nu + iu + k]) break grow
+            hw++
+          }
+          for (let r = 0; r < hw; r++) mask.fill(0, (jw + r) * nu + iu, (jw + r) * nu + iu + wu)
+          const u0 = lo[u] + iu, w0 = lo[w] + jw
+          const corners = s > 0 ? [[u0, w0], [u0 + wu, w0], [u0 + wu, w0 + hw], [u0, w0 + hw]] : [[u0, w0], [u0, w0 + hw], [u0 + wu, w0 + hw], [u0 + wu, w0]]
+          for (const [cu, cw] of corners) {
+            const p = [0, 0, 0]
+            p[a] = plane; p[u] = cu; p[w] = cw
+            out.pos.push(p[0], p[1], p[2])
+            const n = [0, 0, 0]
+            n[a] = s > 0 ? 127 : -127
+            out.nor.push(n[0], n[1], n[2])
+          }
+          out.count++
+          iu += wu
+        }
+      }
+    }
+  }
+}
+
+/** GLSL: per-pixel voxel colour, ambient occlusion and edge lines from the 3-D texture. */
+const VOLUME_FRAG = /* glsl */ `
+  vec4 vxAt( ivec3 p ) {
+    if ( any( lessThan( p, ivec3( 0 ) ) ) || any( greaterThanEqual( p, uDims ) ) ) return vec4( 0.0 );
+    return texelFetch( uVox, p, 0 );
+  }
+  float vxOcc( ivec3 p ) { return step( 0.5, vxAt( p ).a ); }
+`
+const VOLUME_COLOR = /* glsl */ `
+  {
+    vec3 n = vGridN;
+    ivec3 N = ivec3( round( n ) );
+    ivec3 eu = abs( N.x ) == 1 ? ivec3( 0, 1, 0 ) : abs( N.y ) == 1 ? ivec3( 0, 0, 1 ) : ivec3( 1, 0, 0 );
+    ivec3 ew = abs( N.x ) == 1 ? ivec3( 0, 0, 1 ) : abs( N.y ) == 1 ? ivec3( 1, 0, 0 ) : ivec3( 0, 1, 0 );
+    vec3 p = vGrid - n * 0.5;
+    ivec3 cell = ivec3( floor( p ) );
+    vec4 vx = vxAt( cell );
+    // a pixel exactly on a quad's border can round into the empty cell next to it: step back inside
+    if ( vx.a < 0.5 ) { ivec3 t = cell - eu; vx = vxAt( t ); if ( vx.a > 0.5 ) cell = t; }
+    if ( vx.a < 0.5 ) { ivec3 t = cell - ew; vx = vxAt( t ); if ( vx.a > 0.5 ) cell = t; }
+    if ( vx.a < 0.5 ) { ivec3 t = cell - eu - ew; vx = vxAt( t ); if ( vx.a > 0.5 ) cell = t; }
+    diffuseColor.rgb *= pow( vx.rgb, vec3( 2.2 ) );
+    // ambient occlusion: the 3 x 3 cells in front of the face, blended across the voxel's face
+    ivec3 f = cell + N;
+    float su0 = vxOcc( f - eu ), su1 = vxOcc( f + eu ), sw0 = vxOcc( f - ew ), sw1 = vxOcc( f + ew );
+    float c00 = vxOcc( f - eu - ew ), c10 = vxOcc( f + eu - ew ), c11 = vxOcc( f + eu + ew ), c01 = vxOcc( f - eu + ew );
+    vec4 lvl = vec4(
+      su0 * sw0 > 0.5 ? 0.0 : 3.0 - ( su0 + sw0 + c00 ),
+      su1 * sw0 > 0.5 ? 0.0 : 3.0 - ( su1 + sw0 + c10 ),
+      su1 * sw1 > 0.5 ? 0.0 : 3.0 - ( su1 + sw1 + c11 ),
+      su0 * sw1 > 0.5 ? 0.0 : 3.0 - ( su0 + sw1 + c01 ) );
+    vec4 ao = vec4( 0.45 ) + lvl * vec4( 0.1833 );
+    ao = mix( ao, vec4( 1.0 ), step( 2.5, lvl ) );
+    float tu = clamp( dot( p - vec3( cell ), vec3( eu ) ), 0.0, 1.0 );
+    float tw = clamp( dot( p - vec3( cell ), vec3( ew ) ), 0.0, 1.0 );
+    diffuseColor.rgb *= mix( mix( ao.x, ao.y, tu ), mix( ao.w, ao.z, tu ), tw );
+  }
+`
+const EDGE_LINES = /* glsl */ `
+  {
+    vec3 inPlane = 1.0 - abs( vGridN );
+    vec3 fw = fwidth( vGrid );
+    vec3 d = abs( fract( vGrid ) - 0.5 );
+    float e = max( max( d.x * inPlane.x, d.y * inPlane.y ), d.z * inPlane.z );
+    float px = max( max( fw.x * inPlane.x, fw.y * inPlane.y ), fw.z * inPlane.z );
+    float line = smoothstep( 0.5 - max( px, 0.015 ), 0.5, e ) * ( 1.0 - smoothstep( 0.12, 0.3, px ) );
+    diffuseColor.rgb *= 1.0 - 0.16 * line * uEdge;
+  }
+`
+
 export class VoxelModel {
   readonly payload: VoxelPayload
-  readonly mesh: THREE.Mesh
+  /** the drawn model: a group of chunk meshes (name: voxel-model) */
+  readonly mesh: THREE.Group
   readonly count: number
   /** grid -> world */
   readonly matrix: THREE.Matrix4
@@ -115,14 +242,21 @@ export class VoxelModel {
   readonly obj: Int16Array
   readonly rgb: Uint8Array
   readonly ijk: Uint16Array
-  /** per vertex */
-  private vVox: Uint32Array
-  private vAo: Uint8Array
-  private colour: THREE.BufferAttribute
   readonly material: THREE.MeshStandardMaterial
+  /** true: greedy chunks + 3-D texture; false: per-face fallback */
+  readonly volumetric: boolean
+  readonly stats: { quads: number; chunks: number; buildMs: number; textureMB: number }
   private edgeUniform = { value: 1 }
+  private dims: number[]
+  private tex: THREE.Data3DTexture | null = null
+  private texData: Uint8Array | null = null
+  // fallback (per-face) buffers
+  private vVox: Uint32Array | null = null
+  private vAo: Uint8Array | null = null
+  private colour: THREE.BufferAttribute | null = null
 
-  constructor(payload: VoxelPayload, sceneToWorldM: THREE.Matrix4) {
+  constructor(payload: VoxelPayload, sceneToWorldM: THREE.Matrix4, opts: { forceFaces?: boolean } = {}) {
+    const t0 = performance.now()
     this.payload = payload
     const p = payload
     this.ijk = new Uint16Array(b64(p.ijk).buffer)
@@ -142,55 +276,125 @@ export class VoxelModel {
       .multiply(new THREE.Matrix4().makeTranslation(p.origin_ft[0], p.origin_ft[1], p.origin_ft[2]))
       .multiply(new THREE.Matrix4().makeScale(vs, vs, vs))
 
-    const [X, Y, Z] = p.dims
-    const n = p.n
-    const idx = (i: number, j: number, k: number) => (k * Y + j) * X + i
-    const occ = new Uint8Array(X * Y * Z)
+    const dims = p.dims
+    this.dims = dims
+    const [X, Y, Z] = dims
+    const cells = X * Y * Z
+    const occ = new Uint8Array(cells)
     const ijk = this.ijk
-    for (let v = 0; v < n; v++) occ[idx(ijk[3 * v], ijk[3 * v + 1], ijk[3 * v + 2])] = 1
-    const solid = (i: number, j: number, k: number) => (i >= 0 && j >= 0 && k >= 0 && i < X && j < Y && k < Z && occ[idx(i, j, k)] ? 1 : 0)
+    for (let v = 0; v < p.n; v++) occ[(ijk[3 * v + 2] * Y + ijk[3 * v + 1]) * X + ijk[3 * v]] = 1
 
+    this.volumetric = !opts.forceFaces && cells <= MAX_CELLS && Math.max(X, Y, Z) <= 2048
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: !this.volumetric, roughness: 0.82, metalness: 0.04 })
+    const edge = this.edgeUniform
+    const group = new THREE.Group()
+    group.name = 'voxel-model'
+    group.matrixAutoUpdate = false
+    group.matrix.copy(this.matrix)
+    let quads = 0
+
+    if (this.volumetric) {
+      this.texData = new Uint8Array(cells * 4)
+      const tex = new THREE.Data3DTexture(this.texData, X, Y, Z)
+      tex.format = THREE.RGBAFormat
+      tex.type = THREE.UnsignedByteType
+      tex.minFilter = tex.magFilter = THREE.NearestFilter
+      tex.unpackAlignment = 1
+      tex.generateMipmaps = false
+      this.tex = tex
+      const dimsU = { value: new THREE.Vector3(X, Y, Z) }
+      mat.onBeforeCompile = (sh) => {
+        sh.uniforms.uEdge = edge
+        sh.uniforms.uVox = { value: tex }
+        sh.uniforms.uDimsF = dimsU
+        sh.vertexShader = sh.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying vec3 vGrid;\nvarying vec3 vGridN;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGrid = position;\nvGridN = normal;')
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', `#include <common>
+            precision highp sampler3D;
+            uniform sampler3D uVox;
+            uniform vec3 uDimsF;
+            #define uDims ivec3( uDimsF )
+            varying vec3 vGrid;
+            varying vec3 vGridN;
+            uniform float uEdge;
+            ${VOLUME_FRAG}`)
+          .replace('#include <color_fragment>', VOLUME_COLOR + EDGE_LINES)
+      }
+      mat.customProgramCacheKey = () => 'voxel-volume-v1'
+      // greedy chunks
+      for (let cz = 0; cz < Z; cz += CHUNK) for (let cy = 0; cy < Y; cy += CHUNK) for (let cx = 0; cx < X; cx += CHUNK) {
+        const lo = [cx, cy, cz], hi = [Math.min(cx + CHUNK, X), Math.min(cy + CHUNK, Y), Math.min(cz + CHUNK, Z)]
+        const out: Quads = { pos: [], nor: [], count: 0 }
+        greedyChunk(occ, dims, lo, hi, out)
+        if (!out.count) continue
+        quads += out.count
+        const geo = new THREE.BufferGeometry()
+        geo.setAttribute('position', new THREE.BufferAttribute(new Uint16Array(out.pos), 3))
+        geo.setAttribute('normal', new THREE.BufferAttribute(new Int8Array(out.nor), 3, true))
+        const nv = out.count * 4
+        const index = nv > 65535 ? new Uint32Array(out.count * 6) : new Uint16Array(out.count * 6)
+        for (let f = 0; f < out.count; f++) index.set([4 * f, 4 * f + 1, 4 * f + 2, 4 * f, 4 * f + 2, 4 * f + 3], 6 * f)
+        geo.setIndex(new THREE.BufferAttribute(index, 1))
+        geo.boundingBox = new THREE.Box3(new THREE.Vector3(...lo), new THREE.Vector3(...hi))
+        geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere())
+        const m = new THREE.Mesh(geo, mat)
+        m.castShadow = m.receiveShadow = true
+        group.add(m)
+      }
+    } else {
+      quads = this.buildFaces(occ, group, mat)
+    }
+    if (!this.volumetric) {
+      mat.onBeforeCompile = (sh) => {
+        sh.uniforms.uEdge = edge
+        sh.vertexShader = sh.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying vec3 vGrid;\nvarying vec3 vGridN;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGrid = position;\nvGridN = normal;')
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying vec3 vGrid;\nvarying vec3 vGridN;\nuniform float uEdge;')
+          .replace('#include <color_fragment>', 'diffuseColor.rgb *= pow( vColor.rgb, vec3( 2.2 ) );' + EDGE_LINES)
+      }
+      mat.customProgramCacheKey = () => 'voxel-faces-v2'
+    }
+    this.material = mat
+    this.mesh = group
+    this.stats = { quads, chunks: group.children.length, buildMs: performance.now() - t0, textureMB: this.texData ? this.texData.byteLength / 1048576 : 0 }
+  }
+
+  /** Fallback for grids too big for a 3-D texture: one quad per exposed face, AO per vertex. */
+  private buildFaces(occ: Uint8Array, group: THREE.Group, mat: THREE.Material): number {
+    const [X, Y, Z] = this.dims
+    const idx = (i: number, j: number, k: number) => (k * Y + j) * X + i
+    const solid = (i: number, j: number, k: number) => (i >= 0 && j >= 0 && k >= 0 && i < X && j < Y && k < Z && occ[idx(i, j, k)] ? 1 : 0)
+    const ijk = this.ijk, n = this.count
     let faces = 0
     const q = [0, 0, 0]
-    for (let v = 0; v < n; v++) {
-      for (const [a, s] of FACES) {
-        q[0] = ijk[3 * v]; q[1] = ijk[3 * v + 1]; q[2] = ijk[3 * v + 2]
-        q[a] += s
-        if (!solid(q[0], q[1], q[2])) faces++
-      }
+    for (let v = 0; v < n; v++) for (const [a, s] of FACES) {
+      q[0] = ijk[3 * v]; q[1] = ijk[3 * v + 1]; q[2] = ijk[3 * v + 2]; q[a] += s
+      if (!solid(q[0], q[1], q[2])) faces++
     }
-    const pos = new Uint16Array(faces * 12)
-    const nor = new Int8Array(faces * 12)
-    const index = new Uint32Array(faces * 6)
+    const pos = new Uint16Array(faces * 12), nor = new Int8Array(faces * 12), index = new Uint32Array(faces * 6)
     this.vVox = new Uint32Array(faces * 4)
     this.vAo = new Uint8Array(faces * 4)
-    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]]
-    const rev = [[0, 0], [0, 1], [1, 1], [1, 0]]
-    const b = [0, 0, 0], c3 = [0, 0, 0], s1 = [0, 0, 0], s2 = [0, 0, 0], cr = [0, 0, 0]
-    const ao = [0, 0, 0, 0]
+    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]], rev = [[0, 0], [0, 1], [1, 1], [1, 0]]
+    const b = [0, 0, 0], c3 = [0, 0, 0], s1 = [0, 0, 0], s2 = [0, 0, 0], cr = [0, 0, 0], ao = [0, 0, 0, 0]
     let f = 0
     for (let v = 0; v < n; v++) {
       const i = ijk[3 * v], j = ijk[3 * v + 1], k = ijk[3 * v + 2]
       for (const [a, s, u, w] of FACES) {
-        b[0] = i; b[1] = j; b[2] = k
-        b[a] += s
+        b[0] = i; b[1] = j; b[2] = k; b[a] += s
         if (solid(b[0], b[1], b[2])) continue
         const cs = s > 0 ? corners : rev
         for (let c = 0; c < 4; c++) {
           const [du, dw] = cs[c]
-          c3[0] = i; c3[1] = j; c3[2] = k
-          c3[a] += s > 0 ? 1 : 0
-          c3[u] += du
-          c3[w] += dw
+          c3[0] = i; c3[1] = j; c3[2] = k; c3[a] += s > 0 ? 1 : 0; c3[u] += du; c3[w] += dw
           const o = 4 * f + c
           pos[3 * o] = c3[0]; pos[3 * o + 1] = c3[1]; pos[3 * o + 2] = c3[2]
           nor[3 * o + a] = s > 0 ? 127 : -127
-          // AO from the three cells around this corner in the layer in front of the face
           for (let t = 0; t < 3; t++) { s1[t] = b[t]; s2[t] = b[t]; cr[t] = b[t] }
-          s1[u] += du ? 1 : -1
-          s2[w] += dw ? 1 : -1
-          cr[u] += du ? 1 : -1
-          cr[w] += dw ? 1 : -1
+          s1[u] += du ? 1 : -1; s2[w] += dw ? 1 : -1; cr[u] += du ? 1 : -1; cr[w] += dw ? 1 : -1
           const A = solid(s1[0], s1[1], s1[2]), B = solid(s2[0], s2[1], s2[2]), C = solid(cr[0], cr[1], cr[2])
           const lvl = A && B ? 0 : 3 - (A + B + C)
           ao[c] = lvl
@@ -198,13 +402,11 @@ export class VoxelModel {
           this.vVox[o] = v
         }
         const b0 = 4 * f
-        // flip the quad diagonal toward the brighter pair (no AO seams)
         if (ao[0] + ao[2] > ao[1] + ao[3]) index.set([b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3], 6 * f)
         else index.set([b0 + 1, b0 + 2, b0 + 3, b0 + 1, b0 + 3, b0], 6 * f)
         f++
       }
     }
-
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
     geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3, true))
@@ -213,43 +415,14 @@ export class VoxelModel {
     geo.setIndex(new THREE.BufferAttribute(index, 1))
     geo.boundingBox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(X, Y, Z))
     geo.boundingSphere = geo.boundingBox.getBoundingSphere(new THREE.Sphere())
-
-    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, metalness: 0.04 })
-    const edge = this.edgeUniform
-    mat.onBeforeCompile = (sh) => {
-      sh.uniforms.uEdge = edge
-      sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vGrid;\nvarying vec3 vGridN;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGrid = position;\nvGridN = normal;')
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vGrid;\nvarying vec3 vGridN;\nuniform float uEdge;')
-        .replace(
-          '#include <color_fragment>',
-          `diffuseColor.rgb *= pow( vColor.rgb, vec3( 2.2 ) );
-          {
-            vec3 inPlane = 1.0 - abs( vGridN );
-            vec3 fw = fwidth( vGrid );
-            vec3 d = abs( fract( vGrid ) - 0.5 );
-            float e = max( max( d.x * inPlane.x, d.y * inPlane.y ), d.z * inPlane.z );
-            float px = max( max( fw.x * inPlane.x, fw.y * inPlane.y ), fw.z * inPlane.z );
-            float line = smoothstep( 0.5 - max( px, 0.015 ), 0.5, e ) * ( 1.0 - smoothstep( 0.12, 0.3, px ) );
-            diffuseColor.rgb *= 1.0 - 0.16 * line * uEdge;
-          }`,
-        )
-    }
-    mat.customProgramCacheKey = () => 'voxel-edges-v1'
-    this.material = mat
-    const mesh = new THREE.Mesh(geo, mat)
-    mesh.matrixAutoUpdate = false
-    mesh.matrix.copy(this.matrix)
-    mesh.castShadow = true
-    mesh.receiveShadow = true
-    mesh.name = 'voxel-model'
-    this.mesh = mesh
+    const m = new THREE.Mesh(geo, mat)
+    m.castShadow = m.receiveShadow = true
+    group.add(m)
+    return faces
   }
 
   get faces() {
-    return this.vVox.length / 4
+    return this.stats.quads
   }
 
   set edges(on: boolean) {
@@ -259,21 +432,19 @@ export class VoxelModel {
   /** World-space voxel centres (for the navigation index). */
   centres(): Float32Array {
     const out = new Float32Array(this.count * 3)
-    const v = new THREE.Vector3()
     const e = this.matrix.elements
     for (let p = 0; p < this.count; p++) {
-      v.set(this.ijk[3 * p] + 0.5, this.ijk[3 * p + 1] + 0.5, this.ijk[3 * p + 2] + 0.5)
-      // inline applyMatrix4 (affine)
-      out[3 * p] = e[0] * v.x + e[4] * v.y + e[8] * v.z + e[12]
-      out[3 * p + 1] = e[1] * v.x + e[5] * v.y + e[9] * v.z + e[13]
-      out[3 * p + 2] = e[2] * v.x + e[6] * v.y + e[10] * v.z + e[14]
+      const x = this.ijk[3 * p] + 0.5, y = this.ijk[3 * p + 1] + 0.5, z = this.ijk[3 * p + 2] + 0.5
+      out[3 * p] = e[0] * x + e[4] * y + e[8] * z + e[12]
+      out[3 * p + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]
+      out[3 * p + 2] = e[2] * x + e[6] * y + e[10] * z + e[14]
     }
     return out
   }
 
   /** World bounds of the model. */
   bounds(): THREE.Box3 {
-    return this.mesh.geometry.boundingBox!.clone().applyMatrix4(this.matrix)
+    return new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(...this.dims)).applyMatrix4(this.matrix)
   }
 
   /**
@@ -281,15 +452,10 @@ export class VoxelModel {
    * (systemColour[obj] for MEP elements, grey for the building). selected: object indices to keep bright.
    */
   paint(mode: ColourMode, systemColour: (obj: number) => string | null, selected: Set<number>, highlight: ((v: number) => boolean) | null = null) {
-    const out = this.colour.array as Uint8Array
-    const vox = this.vVox
-    const lin = new Float32Array(256)
-    for (let c = 0; c < 256; c++) { const s = c / 255; lin[c] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4) }
-    const toSrgb = (x: number) => Math.round(255 * Math.pow(Math.min(Math.max(x, 0), 1), 1 / 2.2))
-    // per-voxel base colour (linear)
     const n = this.count
     const base = new Float32Array(n * 3)
     const tmp = new THREE.Color()
+    const lin = srgbToLin
     const classLin = this.classNames.map((name) => tmp.set(CLASS_COLOURS[name] ?? '#8a8f96').toArray() as number[])
     const sysCache = new Map<number, number[] | null>()
     for (let v = 0; v < n; v++) {
@@ -322,17 +488,32 @@ export class VoxelModel {
       }
       base[3 * v] = r * m; base[3 * v + 1] = g * m; base[3 * v + 2] = b * m
     }
-    for (let o = 0; o < vox.length; o++) {
-      const v = vox[o], a = AO[this.vAo[o]]
-      out[3 * o] = toSrgb(base[3 * v] * a)
-      out[3 * o + 1] = toSrgb(base[3 * v + 1] * a)
-      out[3 * o + 2] = toSrgb(base[3 * v + 2] * a)
+    if (this.volumetric) {
+      // one texel per voxel: sRGB colour + occupancy; the shader applies AO
+      const t = this.texData!
+      const [X, Y] = this.dims
+      const ijk = this.ijk
+      for (let v = 0; v < n; v++) {
+        const o = 4 * ((ijk[3 * v + 2] * Y + ijk[3 * v + 1]) * X + ijk[3 * v])
+        t[o] = linToSrgb8(base[3 * v]); t[o + 1] = linToSrgb8(base[3 * v + 1]); t[o + 2] = linToSrgb8(base[3 * v + 2]); t[o + 3] = 255
+      }
+      this.tex!.needsUpdate = true
+      return
     }
-    this.colour.needsUpdate = true
+    const out = this.colour!.array as Uint8Array
+    const vox = this.vVox!, aoLvl = this.vAo!
+    for (let o = 0; o < vox.length; o++) {
+      const v = vox[o], a = AO[aoLvl[o]]
+      out[3 * o] = linToSrgb8(base[3 * v] * a)
+      out[3 * o + 1] = linToSrgb8(base[3 * v + 1] * a)
+      out[3 * o + 2] = linToSrgb8(base[3 * v + 2] * a)
+    }
+    this.colour!.needsUpdate = true
   }
 
   dispose() {
-    this.mesh.geometry.dispose()
+    this.mesh.traverse((o) => { if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose() })
     this.material.dispose()
+    this.tex?.dispose()
   }
 }

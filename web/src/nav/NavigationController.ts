@@ -336,6 +336,7 @@ export class NavigationController {
       this.changed()
       return
     }
+    this.changed() // wake the render loop (rendering is on demand)
     this.anim = {
       t0: performance.now(), ms, fromPos: this.camera.position.clone(), toPos: pos.clone(),
       fromQuat: this.camera.quaternion.clone(), toQuat: quat.clone(),
@@ -611,6 +612,7 @@ export class NavigationController {
     const fraction = notches > 0 ? 1 - Math.pow(1 - this.settings.zoomStep, notches) : -(Math.pow(1 + this.settings.zoomStep, -notches) - 1)
     const q = this.zoomQueue
     this.zoomQueue = { amount: (q?.amount ?? 0) + fraction, toward, limit: hit ? this.nearLimit() : 0 }
+    this.changed() // wake the render loop
   }
 
   private onDoubleClick(e: MouseEvent) {
@@ -700,6 +702,7 @@ export class NavigationController {
     if (['walk', 'fly'].includes(this.tool) && /^(Key[WASDQEC]|Arrow|Space|Shift)/.test(e.code)) {
       if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault()
       this.keys.add(e.code)
+      this.changed() // wake the render loop
     }
   }
 
@@ -819,7 +822,9 @@ export class NavigationController {
       const feet = c.position.y - st.eyeHeight
       const floor = this.floorAt(c.position.x, feet + st.stepHeight, c.position.z, st.bodyRadius * 0.5)
       if (floor >= feet - 0.02) {
-        c.position.y = floor + st.eyeHeight
+        // step up (stairs, curbs) only where the body fits; never ride up through a column or rack
+        const target = floor + st.eyeHeight
+        if (target <= c.position.y + 1e-4 || this.bodyFree(new THREE.Vector3(c.position.x, target, c.position.z))) c.position.y = target
         this.vy = 0
       } else {
         this.vy -= 9.81 * dt

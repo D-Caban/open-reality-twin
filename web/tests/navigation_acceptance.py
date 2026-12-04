@@ -313,8 +313,8 @@ def t_walk(pg):
 
 @check("Walk collision: walls block the walker; turning collision off lets it through")
 def t_walk_collision(pg):
-    # stand 2.5 m west of the east wall (x = 40), facing it
-    pose(pg, (37.0, 1.7, -12.5), (45, 1.7, -12.5))
+    # stand 1.5 m west of the east wall (x = 40), facing it, clear of the column at x 36.5-37.5
+    pose(pg, (38.5, 1.7, -12.5), (45, 1.7, -12.5))
     set_tool(pg, "7")
     settle(pg)
     free = pg.evaluate("(p) => window.__nav.ctl.bodyFree(new window.__nav.ctl.pivot.constructor(...p))", state(pg)["position"])
@@ -329,7 +329,12 @@ def t_walk_collision(pg):
     x2 = state(pg)["position"][0]
     pg.evaluate("() => window.__nav.ctl.setSettings({ collision: true })")
     assert x2 > wall, f"collision off should pass the wall (x {x2:.2f})"
-    return f"stopped at x {blocked_at:.2f} m ({wall - blocked_at:.2f} m from the wall face); collision off reached x {x2:.2f}"
+    # dropped inside a column, gravity must not lift the walker up through it
+    pose(pg, (37.0, 1.7, -12.5), (45, 1.7, -12.5))
+    pg.wait_for_timeout(1500)
+    y = state(pg)["position"][1]
+    assert abs(y - 1.7) < 0.05, f"rode up inside the column to {y:.2f} m"
+    return f"stopped at x {blocked_at:.2f} m ({wall - blocked_at:.2f} m from the wall face); collision off reached x {x2:.2f}; no climbing inside a column"
 
 
 @check("Walk collision: columns and racks block too, the walker slides along them")
@@ -365,7 +370,7 @@ def t_fly(pg):
     hold_key(pg, "q", 400)
     p2 = state(pg)["position"]
     assert p2[1] < p1[1], "Q did not descend"
-    pose(pg, (37.0, 3, -12.5), (45, 3, -12.5))
+    pose(pg, (38.5, 3, -12.5), (45, 3, -12.5))
     pg.keyboard.down("Shift")
     hold_key(pg, "w", 1500)
     pg.keyboard.up("Shift")
