@@ -98,11 +98,16 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 
 ### Deploy (Vercel)
 
-The Vercel project `open-reality-twin` builds `web/` (root directory `web`, `web/vercel.json`) from `main`. On its own
-the deployed viewer runs everything that works in the page: the sample warehouse, the voxel model, navigation, search,
-clash tests, the knowledge graph and Q&A with the built-in tools. Uploads, segmentation and deliverables need the
-Python API (Open3D): run it anywhere (`./run.sh`, a VM or a container) and set `VITE_API_URL` on the Vercel project to
-its HTTPS URL, and `ORT_ALLOWED_ORIGINS` on the API to the Vercel domain.
+One Vercel project runs the whole app (`vercel.json` at the root, project framework *Services*):
+
+| Service | Root | What runs |
+|---|---|---|
+| `web` | `web/` | the viewer (Vite build, served from the CDN) |
+| `api` | `api/` | the API and the full seg3d engine in a container (`api/Dockerfile`: Open3D, OpenUSD, laspy / pye57, rdflib, Claude SDK) |
+
+`/health` and `/jobs/*` route to `api`, everything else to `web`, so the viewer talks to its API on its own origin.
+Every push to `main` deploys to production; other branches get preview URLs. Set `ANTHROPIC_API_KEY` on the project
+for Claude answers. The same image runs anywhere Docker does: `docker build -t ort-api api && docker run -p 8787:8080 ort-api`.
 
 ### 2. Web app
 
