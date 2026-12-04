@@ -98,8 +98,8 @@ export const TOOLS: ToolInfo[] = [
   { tool: 'zoom', name: 'Zoom', key: TOOL_KEYS.zoom, help: 'Drag up / down to zoom toward the point you grab · wheel zooms in every tool' },
   { tool: 'zoomWindow', name: 'Zoom Window', key: TOOL_KEYS.zoomWindow, help: 'Drag a rectangle; the view frames what is inside it' },
   { tool: 'fit', name: 'Fit to View', key: 'F', help: 'Frame the selection, or the whole model' },
-  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · left drag forward to walk, sideways to turn (or WASD) · middle drag rises · walls and columns stop you' },
-  { tool: 'fly', name: 'Fly', key: TOOL_KEYS.fly, help: 'WASD / arrows · Q / E down / up · drag to look · Shift boosts' },
+  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · left drag forward to walk, sideways to turn · W / S move, ← / → turn, A / D step sideways · middle drag rises · walls and columns stop you' },
+  { tool: 'fly', name: 'Fly', key: TOOL_KEYS.fly, help: 'W / S move, ← / → turn, A / D sideways · Q / E down / up · drag to look · Shift boosts' },
   { tool: 'lookAround', name: 'Look Around', key: TOOL_KEYS.lookAround, help: 'Turn your head without moving · Backspace returns to the starting view' },
   { tool: 'lookAt', name: 'Look At', key: TOOL_KEYS.lookAt, help: 'Click a point to turn toward it; it becomes the orbit pivot' },
   { tool: 'measure', name: 'Measure', key: 'M', help: 'Click two points for the distance in feet and inches, with its horizontal and vertical parts' },
@@ -196,7 +196,7 @@ export const SCHEME_HELP: Record<MouseScheme, [string, string][]> = {
     ['Left drag', 'orbit around the point you pressed (white dot)'],
     ['Right / middle drag', 'pan'],
     ['Wheel', 'zoom toward the cursor'],
-    ['Walk', 'WASD / arrows to move, drag to look'],
+    ['Walk', 'W / S to move, ← / → to turn, A / D sideways, drag to look'],
     ['Walk: wheel', 'step forward / back'],
   ],
 }
@@ -246,6 +246,8 @@ export function NavSettingsPanel({ ctl, settings: s, onClose }: SettingsProps) {
         <Toggle label="Collision (walk)" checked={s.collision} onChange={(v) => set({ collision: v })} hint="Walls, columns and racks stop you" />
         <Toggle label="Free movement" checked={s.freeMove} onChange={(v) => set({ freeMove: v, gravity: v ? false : s.gravity })} hint="Walk without gravity: Space up, C down" />
         <Toggle label="Collision (fly)" checked={s.flyCollision} onChange={(v) => set({ flyCollision: v })} />
+        <Toggle label="Reverse turning (walk, fly, look)" checked={s.invertTurn} onChange={(v) => set({ invertTurn: v })} hint="Off: mouse or arrow to the right turns you right" />
+        <Toggle label="Reverse orbit" checked={s.invertOrbit} onChange={(v) => set({ invertOrbit: v })} hint="Off: drag right and the model turns right, as if you held it" />
         <Toggle label="Orbit around selection" checked={s.orbitSelection} onChange={(v) => { set({ orbitSelection: v }); if (v) ctl?.selectionChanged() }} />
       </div>
       <button type="button" className="secondary small" onClick={() => set({ ...DEFAULT_SETTINGS })}>Reset to defaults</button>
@@ -317,7 +319,7 @@ export function NavHud({ ctl, tool, settings: s, measure, following, points }: H
           <button type="button" className={`chip${s.gravity ? ' on' : ''}`} onClick={() => ctl?.setSettings({ gravity: !s.gravity, freeMove: s.gravity ? s.freeMove : false })}>Gravity</button>
           <button type="button" className={`chip${s.collision ? ' on' : ''}`} onClick={() => ctl?.setSettings({ collision: !s.collision })}>Collision</button>
           <span className="nav-hud-keys">
-            {s.walkMouse === 'drive' ? 'Left drag: push to walk, sideways to turn · middle drag: rise · right drag: look' : 'WASD / arrows · drag to look'}
+            {s.walkMouse === 'drive' ? 'Left drag: push to walk, sideways to turn · middle drag: rise · right drag: look' : 'W / S move · ← / → turn · A / D sideways · drag to look'}
             {' · '}{s.walkWheel === 'tilt' ? 'wheel tilts' : s.walkWheel === 'step' ? 'wheel steps' : 'wheel speed'} · Shift run{!s.gravity && s.freeMove ? ' · Space up · C down' : ''}
           </span>
         </>

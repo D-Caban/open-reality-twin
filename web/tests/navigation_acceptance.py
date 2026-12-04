@@ -20,6 +20,7 @@ from playwright.sync_api import sync_playwright
 
 URL = os.environ.get("ORT_URL", "http://127.0.0.1:4173")
 SHOTS = os.environ.get("ORT_SHOTS")  # directory for screenshots (optional)
+ONLY = set(filter(None, os.environ.get("ORT_ONLY", "").split(",")))  # run only these tests (t_ask,t_clash)
 
 results: list[tuple[str, bool, str]] = []
 
@@ -108,6 +109,11 @@ def drag(pg, x0, y0, x1, y1, steps=24, button="left", hold=None):
         hold()
     pg.mouse.up(button=button)
     pg.wait_for_timeout(100)
+
+
+def turn_sign(f0, f1):
+    """> 0 when the view turned right (clockwise seen from above, Y up)."""
+    return -(f0[2] * f1[0] - f0[0] * f1[2])
 
 
 def dist(a, b):
@@ -306,9 +312,9 @@ def t_walk(pg):
     p1 = state(pg)["position"]
     moved = dist(p0, p1)
     assert moved > 0.4 and abs(p1[1] - p0[1]) < 0.05 and p1[0] > p0[0], f"walk moved {moved:.2f} m, dy {p1[1]-p0[1]:.3f}"
-    hold_key(pg, "ArrowLeft", 800)
+    hold_key(pg, "a", 800)
     p2 = state(pg)["position"]
-    assert p2[2] < p1[2] - 0.1, "strafe left (arrow) did not move north"
+    assert p2[2] < p1[2] - 0.1, "strafe left (A) did not move north"
     hold_key(pg, "Space", 600)
     assert abs(state(pg)["position"][1] - p2[1]) < 0.02, "Space moved up with gravity on"
     pg.evaluate("() => window.__nav.ctl.setSettings({ gravity: false, freeMove: true })")
@@ -406,6 +412,7 @@ def t_look_around(pg):
     assert dist(s0["position"], s1["position"]) < 1e-9, "camera moved"
     assert angle_deg(s0["forward"], s1["forward"]) > 15, "did not turn"
     assert s1["up"] == [0, 1, 0]
+    assert turn_sign(s0["forward"], s1["forward"]) > 0, "dragging right turned left"
     pg.keyboard.press("Backspace")
     settle(pg)
     s2 = state(pg)
@@ -582,6 +589,22 @@ def t_walk_drive(pg):
     s2 = state(pg)
     turned = angle_deg(s1["forward"], s2["forward"])
     assert turned > 10 and dist(s1["position"], s2["position"]) < 0.2, f"turned {turned:.0f}°"
+    assert turn_sign(s1["forward"], s2["forward"]) > 0, "mouse to the right turned left"
+    # the right arrow turns right, the left arrow turns left; A / D step sideways without turning
+    def hold(key, ms=700):
+        pg.keyboard.down(key); pg.wait_for_timeout(ms); pg.keyboard.up(key); pg.wait_for_timeout(120)
+        return state(pg)
+    a = state(pg); b = hold("ArrowRight")
+    assert turn_sign(a["forward"], b["forward"]) > 0 and dist(a["position"], b["position"]) < 0.05, "→ did not turn right"
+    c = hold("ArrowLeft")
+    assert turn_sign(b["forward"], c["forward"]) < 0, "← did not turn left"
+    d = hold("KeyD", 500)
+    assert angle_deg(c["forward"], d["forward"]) < 1 and dist(c["position"], d["position"]) > 0.2, "D did not step sideways"
+    # Reverse turning flips it
+    pg.evaluate("() => window.__nav.ctl.setSettings({ invertTurn: true })")
+    e = hold("ArrowRight")
+    pg.evaluate("() => window.__nav.ctl.setSettings({ invertTurn: false })")
+    assert turn_sign(d["forward"], e["forward"]) < 0, "Reverse turning had no effect"
     # middle drag forward: rise (gravity turns off so you stay up)
     y0 = s2["position"][1]
     drag(pg, cx, cy, cx, cy - 120, button="middle")
@@ -699,7 +722,7 @@ def t_raymarch(pg):
 
 @check("Prompt bar: search finds and flies to objects; questions are answered and highlight what they name")
 def t_ask(pg):
-    pose(pg, *OVERVIEW)
+    pose(pg, *INSIDE)  # FP1 spans the building: from the overview, framing it barely moves the camera
     bar = pg.locator("#ask-input")
     bar.click()
     pg.keyboard.type("FP1")
@@ -942,6 +965,63 @@ def t_views(pg):
     return f"returned within {back * 100:.1f} cm"
 
 
+@check("Clash tests: run on their own, report closest calls, find clashes when a limit tightens, show one, track status, export")
+def t_clash(pg):
+    pose(pg, *OVERVIEW)
+    open_panel(pg, "clash")
+    pg.wait_for_function("() => document.querySelectorAll('.clash-tests li').length === 6 && document.querySelector('.clash-tests .ct-count.ok')", timeout=8000)
+    counts = pg.locator(".clash-tests .ct-count").all_inner_texts()
+    assert counts == ["✓"] * 6, counts  # the sample is clean
+    closest = pg.locator(".clash-tests li").nth(3).locator("small").inner_text()
+    assert closest.startswith("Closest:") and "R2" in closest, closest
+    # ask: answered locally from the clash engine
+    close_panels(pg)
+    lead_text, _ = ask(pg, "Are there any clashes?")
+    assert lead_text.startswith("No clashes in 6 tests") and "closest call" in lead_text, lead_text
+    # tighten the clearance over racks to 24 in: the lights and trays 20 in over R2 now fail
+    open_panel(pg, "clash")
+    box = pg.locator('.clash-tests input[type=number]').nth(3)
+    box.fill("24")
+    pg.wait_for_function("() => document.querySelectorAll('.clash-list li').length > 0", timeout=8000)
+    n = pg.locator(".clash-list li").count()
+    first = pg.locator(".clash-list li").first
+    label = first.locator("button span").inner_text()
+    p0 = state(pg)["position"]
+    first.locator("button").click()
+    settle(pg)
+    assert dist(p0, state(pg)["position"]) > 1, "did not fly to the clash"
+    assert pg.locator(".callout").count() >= 1, "the clash objects are not numbered in the model"
+    # status: approve the first; the open count drops
+    first.locator("select").select_option("approved")
+    pg.wait_for_timeout(200)
+    open_after = pg.locator(".clash-list li").count()
+    assert open_after == n - 1, (n, open_after)
+    with pg.expect_download() as dl:
+        pg.locator(".pop button", has_text="Export CSV").click()
+    csv = open(dl.value.path(), encoding="utf-8").read()
+    assert csv.startswith('"Clash","Test","Status"') and "approved" in csv, csv[:200]
+    # put it back
+    if not pg.evaluate("() => document.querySelector('.clash-setup').open"):
+        pg.locator(".clash-setup summary").click()
+    pg.locator('.clash-tests input[type=number]').nth(3).fill("12")
+    pg.wait_for_timeout(500)
+    close_panels(pg)
+    return f"clean sample: 6 tests pass ({closest}); at 24 in: {n} clashes, first {label}; approved one; CSV {len(csv.splitlines()) - 1} rows"
+
+
+@check("Built-in model: answers plain questions about systems, counts and extremes without Claude")
+def t_local(pg):
+    out = []
+    for q, want in [("where are all the FP pipes?", "10 pipes of FP1"),
+                    ("Show me the lowest and highest system in the model.", "Lowest: LT1"),
+                    ("how many rack are here", "There are 4 racks"),
+                    ("what is the longest duct", "The longest duct is M140")]:
+        text, foot = ask(pg, q)
+        assert want in text, (q, text)
+        out.append(text.split(".")[0])
+    return " | ".join(out)
+
+
 @check("Labels: filter query, relabel with review, crop to selection, exports (JSON and a MuJoCo scene)")
 def t_labels(pg):
     bar = pg.locator("#ask-input")
@@ -1007,7 +1087,9 @@ def main() -> int:
         for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
                   t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick,
                   t_walk_drive, t_revizto, t_raymarch, t_ask, t_measure, t_points, t_layers, t_route, t_fitcheck, t_view,
-                  t_views, t_labels, t_large]:
+                  t_views, t_labels, t_clash, t_local, t_large]:
+            if ONLY and t.__name__ not in ONLY:
+                continue
             t(pg)
         b.close()
     width = max(len(n) for n, _, _ in results)

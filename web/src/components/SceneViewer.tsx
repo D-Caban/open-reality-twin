@@ -69,6 +69,8 @@ export type ViewerProps = {
   pins?: { name: string; p: THREE.Vector3 }[]
   /** numbered callouts over the objects an answer names (top centre of each), and the chip pressed */
   callouts?: { n: number; id: string; p: THREE.Vector3; on: boolean; box: THREE.Box3 }[]
+  /** the clash being looked at: where the two objects meet */
+  clashBox?: THREE.Box3 | null
   onCallout?: (id: string) => void
   onPoint?: (hit: RayHit) => void
   onClearPins?: () => void
@@ -536,10 +538,11 @@ function discTexture(): THREE.Texture {
 }
 
 /** Measurements, the what-if layout box, the guided route and the section box outline. */
-function WorkOverlay({ measures, pending, layoutBox, route, crop, pins, callouts }: {
+function WorkOverlay({ measures, pending, layoutBox, route, crop, pins, callouts, clashBox }: {
   measures: Measure[]; pending: THREE.Vector3 | null; layoutBox?: { box: THREE.Box3; ok: boolean } | null
   route?: THREE.Vector3[] | null; crop?: THREE.Box3 | null; pins?: { name: string; p: THREE.Vector3 }[]
   callouts?: { n: number; p: THREE.Vector3; on: boolean }[]
+  clashBox?: THREE.Box3 | null
 }) {
   const { scene, invalidate } = useThree()
   useEffect(() => {
@@ -582,6 +585,13 @@ function WorkOverlay({ measures, pending, layoutBox, route, crop, pins, callouts
       g.add(ribbon, dot(pts[pts.length - 1], 0x5fd3ff, 0.16))
     }
     if (crop) g.add(new THREE.Box3Helper(crop, 0xb9c7d6))
+    if (clashBox && !clashBox.isEmpty()) {
+      // the clash: a red volume where the two meet, and a dot at its centre
+      const size = clashBox.getSize(new THREE.Vector3()).max(new THREE.Vector3(0.06, 0.06, 0.06))
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(size.x, size.y, size.z), new THREE.MeshBasicMaterial({ color: 0xff3b30, transparent: true, opacity: 0.35, depthWrite: false }))
+      mesh.position.copy(clashBox.getCenter(new THREE.Vector3()))
+      g.add(mesh, new THREE.Box3Helper(clashBox, 0xff3b30), dot(clashBox.getCenter(new THREE.Vector3()), 0xff3b30, 0.09))
+    }
     // pins: a dot and a short stem, so the exact point reads against the voxels
     for (const pin of pins ?? []) g.add(dot(pin.p, 0xff7ad9, 0.06), line([pin.p, pin.p.clone().add(new THREE.Vector3(0, 0.6, 0))], 0xff7ad9))
     // answer callouts: a leader from the top of the object up to its numbered badge
@@ -593,7 +603,7 @@ function WorkOverlay({ measures, pending, layoutBox, route, crop, pins, callouts
       scene.remove(g)
       g.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
     }
-  }, [measures, pending, layoutBox, route, crop, pins, callouts, scene, invalidate])
+  }, [measures, pending, layoutBox, route, crop, pins, callouts, clashBox, scene, invalidate])
   return null
 }
 
@@ -712,7 +722,7 @@ export function SceneViewer(props: ViewerProps) {
       >
         <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
-        <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} callouts={props.callouts} />
+        <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} callouts={props.callouts} clashBox={props.clashBox} />
       </Canvas>
       {empty ? null : (
         <>

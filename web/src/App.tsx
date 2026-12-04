@@ -9,6 +9,7 @@ import type { RayHit } from './nav/SpatialIndex'
 import { checkFit, findRoute, viewObjects, whereOnScreen, WALKER, WHEELCHAIR } from './spatial/analysis'
 import { MATERIALS, physicalOf, toMJCF, type Attrs } from './spatial/physics'
 import { saveFile } from './lib/save'
+import { DEFAULT_TESTS, brief as clashBrief, clashSummary, fmtIn, runClashTests, toCSV, type Box as BoxFt, type Clash, type ClashTest, type RunResult, type SceneFt, type Status } from './spatial/clash'
 import {
   askScene,
   deliverableUrl,
@@ -42,7 +43,7 @@ import {
 } from './viewer/VoxelModel'
 
 type Mode = 'landing' | 'app'
-type Panel = 'scan' | 'display' | 'systems' | 'objects' | 'layout' | 'views' | 'points' | 'info'
+type Panel = 'scan' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'views' | 'points' | 'info'
 type SavedView = { name: string; pos: number[]; quat: number[]; up: number[] }
 type FitInfo = {
   box: THREE.Box3; ok: boolean; clashes: { label: string; k?: number; cells: number }[]
@@ -51,7 +52,7 @@ type FitInfo = {
 type RouteInfo = { points: THREE.Vector3[]; length: number; label: string; wheelchair: boolean }
 /** a pinned point: world position, scene feet (z from the floor), voxel cell */
 type Pin = { name: string; p: THREE.Vector3; ft: { x: number; y: number; z: number }; cell: number[] | null; what: string }
-type Stored = { views?: SavedView[]; corrections?: Record<string, { from: string; to: string }>; confirmed?: string[]; attrs?: Record<string, Attrs>; pins?: { name: string; ft: { x: number; y: number; z: number } }[] }
+type Stored = { views?: SavedView[]; corrections?: Record<string, { from: string; to: string }>; confirmed?: string[]; attrs?: Record<string, Attrs>; pins?: { name: string; ft: { x: number; y: number; z: number } }[]; clashTests?: { id: string; on: boolean; value: number }[]; clashes?: Clash[] }
 
 const CONDITIONS = ['good', 'fair', 'poor', 'damaged']
 const nice = (c: string) => c.replace(/_/g, ' ')
@@ -142,6 +143,12 @@ export default function App() {
   const [corrections, setCorrections] = useState<Record<string, { from: string; to: string }>>({})
   const [confirmed, setConfirmed] = useState<string[]>([])
   const [attrs, setAttrs] = useState<Record<string, Attrs>>({})
+  // automated clash tests: settings and the last run, kept per file so statuses carry over
+  const [clashTests, setClashTests] = useState<ClashTest[]>(DEFAULT_TESTS)
+  const [clashRun, setClashRun] = useState<RunResult | null>(null)
+  const [clashPick, setClashPick] = useState<string | null>(null)
+  const [clashShow, setClashShow] = useState<'open' | 'new' | 'all'>('open')
+  const clashPrev = useRef<Clash[]>([])
   const [review, setReview] = useState(false)
   const [includeView, setIncludeView] = useState(false)
   const [pins, setPins] = useState<Pin[]>([])
@@ -254,14 +261,19 @@ export default function App() {
     setAttrs(st.attrs ?? {})
     storedPins.current = st.pins ?? []
     setPins([])
+    setClashTests(DEFAULT_TESTS.map((t) => { const k = st.clashTests?.find((x) => x.id === t.id); return k ? { ...t, on: k.on, value: k.value } : t }))
+    clashPrev.current = st.clashes ?? []
+    setClashRun(null)
+    setClashPick(null)
     justLoaded.current = true
   }, [storeKey])
   useEffect(() => {
     if (!storeKey) return
     if (justLoaded.current) { justLoaded.current = false; return }
     const pinsFt = pins.length || !storedPins.current?.length ? pins.map((x) => ({ name: x.name, ft: x.ft })) : storedPins.current
-    try { window.localStorage.setItem(storeKey, JSON.stringify({ views, corrections, confirmed, attrs, pins: pinsFt })) } catch { /* private window */ }
-  }, [storeKey, views, corrections, confirmed, attrs, pins])
+    const clashes = clashRun ? clashRun.clashes : clashPrev.current
+    try { window.localStorage.setItem(storeKey, JSON.stringify({ views, corrections, confirmed, attrs, pins: pinsFt, clashTests: clashTests.map((t) => ({ id: t.id, on: t.on, value: t.value })), clashes })) } catch { /* private window */ }
+  }, [storeKey, views, corrections, confirmed, attrs, pins, clashTests, clashRun])
 
   // human-in-the-loop corrections, onto the scene graph (and Claude's copy) and the voxel classes
   const correctionMap = useMemo(() => Object.fromEntries(Object.entries(corrections).map(([id, c]) => [id, c.to])), [corrections])
@@ -638,13 +650,115 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     return { text: `${lead}\n${text}`, lead, mode: 'rules', tools: ['point_info'], ids, focus: [...new Set([...atIds, ...ids])], marks: [], stay: true }
   }, [pins, pointInfo, addPin, fromFt, sceneIndex])
 
+  // ------------------------------------------------------------------ automated clash tests
+  /** a box in scene feet (z above the floor) as a world box */
+  const worldBoxOf = useCallback((b: BoxFt) => {
+    const pts: THREE.Vector3[] = []
+    for (const x of [b.min[0], b.max[0]]) for (const y of [b.min[1], b.max[1]]) for (const z of [b.min[2], b.max[2]]) pts.push(fromFt(x, y, z))
+    return new THREE.Box3().setFromPoints(pts)
+  }, [fromFt])
+  /** voxel check: cells of a and of b inside the shared region (grown by a cell, so touching counts) */
+  const confirmClash = useCallback((a: string, b: string, box: BoxFt) => {
+    const index = apiRef.current?.index()
+    const ka = sceneIndex.get(a), kb = sceneIndex.get(b)
+    if (!index || ka === undefined || kb === undefined || !voxels) return null
+    const w = worldBoxOf(box).expandByScalar(index.cell)
+    const m = index.payloadsInBox(w.min, w.max)
+    return Math.min(m.get(SCENE_BASE + ka) ?? 0, m.get(SCENE_BASE + kb) ?? 0)
+  }, [sceneIndex, voxels, worldBoxOf])
+  const runClash = useCallback((tests?: ClashTest[]) => {
+    if (!sceneFt) return null
+    const r = runClashTests(sceneFt as SceneFt, { tests: tests ?? clashTests, confirm: confirmClash, previous: clashRun?.clashes ?? clashPrev.current })
+    setClashRun(r)
+    return r
+  }, [sceneFt, clashTests, confirmClash, clashRun])
+  // automatic: whenever the model, its labels or the test settings change (a few ms on a typical scan)
+  const runClashRef = useRef(runClash)
+  runClashRef.current = runClash
+  useEffect(() => {
+    if (!sceneFt) return
+    const t = window.setTimeout(() => runClashRef.current(), 250)
+    return () => window.clearTimeout(t)
+  }, [sceneFt, clashTests, api])
+  const clashOpen = useMemo(() => (clashRun?.clashes ?? []).filter((c) => c.status !== 'resolved' && c.status !== 'approved'), [clashRun])
+  const pickedClash = useMemo(() => clashRun?.clashes.find((c) => c.id === clashPick) ?? null, [clashRun, clashPick])
+  const clashBoxDrawn = useMemo(() => (pickedClash ? worldBoxOf(pickedClash.box).expandByScalar(0.05) : null), [pickedClash, worldBoxOf])
+  const showClash = useCallback((c: Clash) => {
+    setClashPick(c.id)
+    const ids = [c.a, c.b].filter((x) => sceneIndex.has(x))
+    const idx = ids.map((x) => sceneIndex.get(x)!)
+    setSelected(null)
+    setSelectedScene(idx)
+    setCallouts(ids)
+    setCalloutOn(null)
+    setFlyTo((f) => ({ box: worldBoxOf(c.box).expandByScalar(3), n: (f?.n ?? 0) + 1 }))
+  }, [sceneIndex, worldBoxOf])
+  const setClashStatus = useCallback((id: string, status: Status, note?: string) => {
+    setClashRun((r) => (r ? { ...r, clashes: r.clashes.map((c) => (c.id === id ? { ...c, status, ...(note !== undefined ? { note } : {}) } : c)) } : r))
+  }, [])
+  const exportClashes = () => {
+    if (!clashRun) return
+    const base = (fileName ?? 'scene').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w -]+/g, '').trim() || 'scene'
+    void saveFile(`${base} clashes.csv`, toCSV(clashRun.clashes, clashTests), 'text/csv')
+  }
+  const clashReport = useCallback((i: Record<string, unknown>) => {
+    let tests = clashTests
+    const want = Array.isArray(i.tests) ? (i.tests as unknown[]).map(String) : null
+    const set = (i.settings && typeof i.settings === 'object' ? i.settings : {}) as Record<string, unknown>
+    if (want?.length || Object.keys(set).length) {
+      tests = clashTests.map((t) => ({ ...t, on: want?.length ? want.includes(t.id) : t.on, value: Number.isFinite(Number(set[t.id])) ? Number(set[t.id]) : t.value }))
+      setClashTests(tests)
+    }
+    const r = runClash(tests)
+    if (!r) return { error: 'No scene graph to test' }
+    return clashSummary(r, tests)
+  }, [clashTests, runClash])
+  const clashAnswer = useCallback((): Answer => {
+    const r = runClash()
+    if (!r) return { text: 'There is no scene graph to test yet.', mode: 'rules', tools: ['run_clash_tests'], ids: [], marks: [], stay: true }
+    const open = r.clashes.filter((c) => c.status !== 'resolved' && c.status !== 'approved')
+    const on = clashTests.filter((t) => t.on)
+    if (!open.length) {
+      const tight = on.map((t) => ({ t, c: r.perTest[t.id]?.closest })).filter((x) => x.c).sort((p, q) => p.c!.margin_in - q.c!.margin_in)[0]
+      const lead = `No clashes in ${on.length} tests${tight ? `; the closest call is ${tight.c!.text} (${tight.t.name.toLowerCase()})` : ''}.`
+      const rest = on.map((t) => `${t.name}: passes${r.perTest[t.id]?.closest ? `, closest ${r.perTest[t.id]!.closest!.text}` : ''}`).join('.\n')
+      return { text: `${lead}\n${rest}.\nChecked ${r.pairsChecked} pairs in ${Math.max(1, Math.round(r.ms))} ms.`, lead, mode: 'rules', tools: ['run_clash_tests'], ids: tight ? [tight.c!.a, tight.c!.b].filter((x) => sceneIndex.has(x)) : [], focus: tight ? [tight.c!.a, tight.c!.b].filter((x) => sceneIndex.has(x)) : [], marks: [], stay: true }
+    }
+    const fresh = open.filter((c) => c.status === 'new').length
+    const w = open[0]
+    showClash(w)
+    const lead = `${open.length} open clash${open.length === 1 ? '' : 'es'}${fresh ? ` (${fresh} new)` : ''}; the worst is ${w.id}: ${w.why}`
+    const rest = open.slice(0, 8).map((c) => `${c.id} ${c.label}: ${c.why}`).join('\n')
+    return { text: `${lead}\n${rest}`, lead, mode: 'rules', tools: ['run_clash_tests'], ids: [...new Set(open.flatMap((c) => [c.a, c.b]))].filter((x) => sceneIndex.has(x)), focus: [w.a, w.b].filter((x) => sceneIndex.has(x)), marks: [], stay: true }
+  }, [runClash, clashTests, sceneIndex, showClash])
+
   // Claude's page tools call the latest versions of these
-  const pageFns = useRef({ viewReport, routeReport, fitReport, pointInfo, wheelchair })
-  useEffect(() => { pageFns.current = { viewReport, routeReport, fitReport, pointInfo, wheelchair } })
+  const pageFns = useRef({ viewReport, routeReport, fitReport, pointInfo, wheelchair, clashReport, clashRun, showClash, setClashStatus })
+  useEffect(() => { pageFns.current = { viewReport, routeReport, fitReport, pointInfo, wheelchair, clashReport, clashRun, showClash, setClashStatus } })
   const pageTools = useMemo<PageTool[]>(() => [
     { name: 'whats_in_view', description: "What the user's current view shows: camera position (scene feet, heading, pitch) and the objects in view with screen position, share of the view and nearest distance (ft), largest first.", inputSchema: { type: 'object', properties: {} }, execute: () => pageFns.current.viewReport() },
     { name: 'route_to', description: 'Draw a walkable route on the floor from the camera to a target (an object id like R2 or M14, a class like "nearest column", "nearest exit", a system id, or a pin like P1) and report its length (ft) and walking time. wheelchair: plan for a wheelchair (wider path, no steps). The user can then walk it.', inputSchema: { type: 'object', properties: { target: { type: 'string' }, wheelchair: { type: 'boolean' } }, required: ['target'] }, execute: (i) => pageFns.current.routeReport(String(i.target ?? ''), typeof i.wheelchair === 'boolean' ? i.wheelchair : pageFns.current.wheelchair) },
     { name: 'check_fit', description: 'Place a box of width x depth x height (feet) standing on the floor and check it against the scan: objects it would clash with and the headroom above it. x_ft / y_ft: box centre on the plan (scene feet); omit them to use the first open floor area that fits. Shows the box in the model.', inputSchema: { type: 'object', properties: { width_ft: { type: 'number' }, depth_ft: { type: 'number' }, height_ft: { type: 'number' }, x_ft: { type: 'number' }, y_ft: { type: 'number' } }, required: ['width_ft', 'depth_ft', 'height_ft'] }, execute: (i) => pageFns.current.fitReport(i) },
+    { name: 'run_clash_tests', description: `Run the automated clash tests (a few ms): counts per test, each test's closest call, and the worst open clashes (id, objects, penetration or gap in inches, location ft, status). Tests: ${DEFAULT_TESTS.map((t) => `${t.id} (${t.value} ${t.unit})`).join(', ')}. Optional: tests (ids to run); settings ({test id: value} in that test's unit; a negative hard-test value requires that much clearance).`, inputSchema: { type: 'object', properties: { tests: { type: 'array', items: { type: 'string' } }, settings: { type: 'object' } } }, execute: (i) => pageFns.current.clashReport(i) },
+    { name: 'list_clashes', description: 'Clashes from the last run, worst first, optionally filtered by test id, status (new, active, reviewed, approved, resolved) or an object id they involve.', inputSchema: { type: 'object', properties: { test: { type: 'string' }, status: { type: 'string' }, object: { type: 'string' }, limit: { type: 'number' } } }, execute: (i) => {
+      const r = pageFns.current.clashRun
+      if (!r) return { error: 'Run run_clash_tests first' }
+      const o = i.object ? String(i.object).toUpperCase() : null
+      const hits = r.clashes.filter((c) => (!i.test || c.test === i.test) && (!i.status || c.status === i.status) && (!o || c.a === o || c.b === o))
+      return { count: hits.length, clashes: hits.slice(0, Math.min(40, Number(i.limit) || 15)).map(clashBrief) }
+    } },
+    { name: 'show_clash', description: 'Show one clash in the 3-D view: frames it, highlights and numbers its two objects, and outlines where they meet.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, execute: (i) => {
+      const c = pageFns.current.clashRun?.clashes.find((x) => x.id === String(i.id).toUpperCase())
+      if (!c) throw new Error(`No clash ${String(i.id)}`)
+      pageFns.current.showClash(c)
+      return { shown: c.id, objects: [c.a, c.b] }
+    } },
+    { name: 'set_clash_status', description: 'Mark a clash reviewed or approved (accepted as is), or back to active, with an optional note. Only when the user asks.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, status: { type: 'string', enum: ['active', 'reviewed', 'approved'] }, note: { type: 'string' } }, required: ['id', 'status'] }, execute: (i) => {
+      const st = String(i.status)
+      if (!['active', 'reviewed', 'approved'].includes(st)) throw new Error('status must be active, reviewed or approved')
+      pageFns.current.setClashStatus(String(i.id).toUpperCase(), st as Status, i.note ? String(i.note) : undefined)
+      return { id: String(i.id).toUpperCase(), status: st }
+    } },
     { name: 'point_info', description: 'The exact voxel at a point (x, y in scene feet, z in feet above the floor): whether it is occupied and by what, its voxel cell and layer, the height above the surface below, the clear height above and what is there, and objects within 5 ft.', inputSchema: { type: 'object', properties: { x_ft: { type: 'number' }, y_ft: { type: 'number' }, z_ft: { type: 'number' } }, required: ['x_ft', 'y_ft', 'z_ft'] }, execute: (i) => pageFns.current.pointInfo(Number(i.x_ft), Number(i.y_ft), Number(i.z_ft)) },
   ], [])
 
@@ -741,7 +855,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             image: view && (includeView || intent === 'view') ? () => apiRef.current?.capture(768) ?? Promise.resolve(null) : undefined,
             pageTools: view ? pageTools : undefined,
             pageOnly: view && (intent !== null || includeView),
-            local: (qq) => (intent === 'view' ? viewAnswer() : intent === 'fit' ? fitAnswer(qq) : null),
+            local: (qq) => (intent === 'view' ? viewAnswer() : intent === 'fit' ? fitAnswer(qq) : intent === 'clash' ? clashAnswer() : null),
           })
         } else {
           const r = await askScene(jobId!, text, history)
@@ -770,7 +884,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         askCtl.current = null
       }
     },
-    [asking, brain, jobId, apiOk, thread, sceneIndex, unionOf, includeView, viewContext, pageTools, viewAnswer, fitAnswer, routeAnswer, pointAnswer],
+    [asking, brain, jobId, apiOk, thread, sceneIndex, unionOf, includeView, viewContext, pageTools, viewAnswer, fitAnswer, routeAnswer, pointAnswer, clashAnswer],
   )
 
   useEffect(() => {
@@ -1034,6 +1148,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     { id: 'systems', label: 'MEP systems', show: Boolean(sceneDoc?.systems?.length), icon: <path d="M3 8h8a3 3 0 0 1 3 3v8M3 13h5a2 2 0 0 1 2 2v4M14 5h7M17.5 5v6M21 11h-7" />, badge: sceneDoc?.systems?.length ? String(sceneDoc.systems.length) : undefined },
     { id: 'objects', label: 'Objects', show: Boolean(sceneDoc || result), icon: <path d="M5 6h14M5 12h14M5 18h9" />, badge: sceneDoc ? String(sceneDoc.objects.length) : result ? String(result.object_count ?? 0) : undefined },
     { id: 'layout', label: 'Layout check', show: Boolean(voxels && api), icon: <path d="M4 9l8-4 8 4v7l-8 4-8-4zM4 9l8 4 8-4M12 13v7" /> },
+    { id: 'clash', label: 'Clash tests', show: Boolean(sceneFt), icon: <><path d="M5 5l6 6M13 13l6 6M19 5l-6 6M11 13l-6 6" /><circle cx="12" cy="12" r="2" /></>, badge: clashOpen.length ? String(clashOpen.length) : undefined },
     { id: 'views', label: 'Saved views', show: Boolean(api && hasModel), icon: <><path d="M4 8h3l1.5-2h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>, badge: views.length ? String(views.length) : undefined },
     { id: 'points', label: 'Points (X, Y, Z)', show: Boolean(api && voxels), icon: <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11zM12 7.5v5M9.5 10h5" />, badge: pins.length ? String(pins.length) : undefined },
     { id: 'info', label: 'Selection', show: Boolean(one || selected || selectedScene.length > 1), icon: <><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5M12 8v.01" /></> },
@@ -1105,6 +1220,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         onPick={onPick}
         crop={crop}
         layoutBox={layoutBox}
+        clashBox={clashBoxDrawn}
         route={route?.points ?? null}
         onPlace={placing ? onPlace : null}
         onApi={onApi}
@@ -1417,6 +1533,65 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   ))}
                 </ul>
               ) : <p className="muted-note">Save viewpoints to come back to, or play them as a flythrough.</p>}
+            </>
+          ) : null}
+
+          {panel === 'clash' ? (
+            <>
+              {clashRun ? <p className="clash-sum">{clashRun.pairsChecked} pairs checked in {Math.max(1, Math.round(clashRun.ms))} ms · {clashOpen.length} open</p> : null}
+              {clashRun?.clashes.length ? (
+                <>
+                  <div className="chips" role="radiogroup" aria-label="Which clashes">
+                    {(['open', 'new', 'all'] as const).map((k) => (
+                      <button key={k} type="button" role="radio" aria-checked={clashShow === k} className={`chip${clashShow === k ? ' on' : ''}`} onClick={() => setClashShow(k)}>{k === 'open' ? 'Open' : k === 'new' ? 'New' : 'All'}</button>
+                    ))}
+                  </div>
+                  <ul className="clash-list">
+                    {clashRun.clashes.filter((c) => (clashShow === 'all' ? true : clashShow === 'new' ? c.status === 'new' : c.status !== 'resolved' && c.status !== 'approved')).slice(0, 60).map((c) => (
+                      <li key={c.id} className={c.id === clashPick ? 'on' : ''}>
+                        <button type="button" onClick={() => showClash(c)} title={c.why}>
+                          <b className={`sev ${c.severity >= 70 ? 'hi' : c.severity >= 45 ? 'mid' : 'lo'}`}>{c.id}</b>
+                          <span>{c.label}</span>
+                          <small>{c.kind === 'hard' ? (c.amount_in > 0 ? `${fmtIn(c.amount_in)} into` : `${fmtIn(-c.amount_in)} apart`) : c.test === 'aisle-egress' ? 'in the way' : `${fmtIn(c.amount_in)} gap`} · {c.verified === 'voxels' ? 'scan-checked' : 'box'}</small>
+                        </button>
+                        <select value={c.status} aria-label={`Status of ${c.id}`} onChange={(e) => setClashStatus(c.id, e.target.value as Status)}>
+                          {(['new', 'active', 'reviewed', 'approved', 'resolved'] as const).map((st) => <option key={st} value={st} disabled={st === 'resolved' || (st === 'new' && c.status !== 'new')}>{st}</option>)}
+                        </select>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : clashRun ? <p className="fit-result ok"><strong>No clashes</strong><span>Every test passes. Each test above shows its closest call.</span></p> : null}
+              <div className="row">
+                <button type="button" className="small" onClick={() => runClash()}>Run now</button>
+                <button type="button" className="secondary small" disabled={!canAsk} onClick={() => void ask('Review the clash test results: which clashes or near misses to deal with first, the likely cause of each, and a practical fix.')}>Review with Claude</button>
+                <button type="button" className="secondary small" disabled={!clashRun?.clashes.length} onClick={exportClashes}>Export CSV</button>
+              </div>
+              <details className="clash-setup" open={!clashOpen.length}>
+                <summary>Tests and limits</summary>
+                <p className="muted-note">Tests run on their own whenever the model, its labels or a setting changes. Overlaps are checked against the scan's voxels, and expected contacts (hangers, heads on their pipes, connected runs) are left out.</p>
+              <ul className="clash-tests">
+                {clashTests.map((t) => {
+                  const pt = clashRun?.perTest[t.id]
+                  const n = pt?.found ?? 0
+                  return (
+                    <li key={t.id} className={t.on ? '' : 'off'}>
+                      <label className="ct-name">
+                        <input type="checkbox" checked={t.on} onChange={(e) => setClashTests((ts) => ts.map((x) => (x.id === t.id ? { ...x, on: e.target.checked } : x)))} />
+                        <span>{t.name}</span>
+                      </label>
+                      <span className="ct-val" title={t.kind === 'hard' ? 'Penetration allowed (negative: clearance required)' : 'Required'}>
+                        <input type="number" step={t.unit === 'in' ? 0.5 : 1} value={t.value} aria-label={`${t.name} setting in ${t.unit === 'in' ? 'inches' : 'feet'}`}
+                          onChange={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) setClashTests((ts) => ts.map((x) => (x.id === t.id ? { ...x, value: v } : x))) }} />
+                        {t.unit}
+                      </span>
+                      <b className={`ct-count ${!t.on ? '' : n ? 'bad' : 'ok'}`}>{t.on ? (n ? n : '✓') : '–'}</b>
+                      <small>{t.on && pt?.closest && !n ? `Closest: ${pt.closest.text}` : t.about}</small>
+                    </li>
+                  )
+                })}
+              </ul>
+              </details>
             </>
           ) : null}
 

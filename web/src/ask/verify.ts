@@ -57,8 +57,12 @@ export function verify(answer: string, results: unknown[], question: string, kno
   const figs = figuresIn(answer)
   const untraced: string[] = []
   let traced = 0
+  // a margin worked out from the question ("3.9 ft over the 21 ft mast"): a measured value minus a figure the user gave
+  const asked: number[] = []
+  numbersOf(question, asked)
+  const near = (c: number, tol: number, h: number) => Math.abs(c - h) <= Math.max(tol, 0.015 * Math.abs(h))
   for (const f of figs) {
-    const ok = f.cands.some(([c, tol]) => hay.some((h) => Math.abs(c - h) <= Math.max(tol, 0.015 * Math.abs(h))))
+    const ok = f.cands.some(([c, tol]) => hay.some((h) => near(c, tol, h)) || asked.some((a) => hay.some((h) => near(c, tol + 0.05, Math.abs(h - a)))))
     if (ok) traced++
     else if (!untraced.includes(f.raw)) untraced.push(f.raw)
   }

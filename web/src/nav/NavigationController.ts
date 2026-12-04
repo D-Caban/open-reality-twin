@@ -70,6 +70,10 @@ export type NavSettings = {
   walkMouse: WalkMouse
   /** walk / fly, wheel: tilt the view, change speed, or step forward / back */
   walkWheel: WalkWheel
+  /** first person (drive, look, arrow keys): mouse or key to the right turns left instead */
+  invertTurn: boolean
+  /** orbit: dragging right swings the camera right (the model turns away) instead of turning the model with the hand */
+  invertOrbit: boolean
 }
 
 export const DEFAULT_SETTINGS: NavSettings = {
@@ -90,6 +94,8 @@ export const DEFAULT_SETTINGS: NavSettings = {
   transitionMs: 450,
   mouseScheme: 'navisworks',
   ...SCHEME_DEFAULTS.navisworks,
+  invertTurn: false,
+  invertOrbit: false,
 }
 
 /** Tool shortcuts (digits are free in every mode: WASD / QE / arrows drive walk and fly). */
@@ -529,7 +535,7 @@ export class NavigationController {
     const c = this.camera
     const s = this.settings.orbitSensitivity
     const p = this.pivot
-    const qYaw = new THREE.Quaternion().setFromAxisAngle(Y, -dx * s)
+    const qYaw = new THREE.Quaternion().setFromAxisAngle(Y, -dx * s * (this.settings.invertOrbit ? -1 : 1))
     const f = this.forward()
     const elev = Math.asin(THREE.MathUtils.clamp(f.y, -1, 1))
     const lim = THREE.MathUtils.degToRad(88)
@@ -553,7 +559,7 @@ export class NavigationController {
     const s = this.settings.orbitSensitivity
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(c.quaternion)
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(c.quaternion)
-    const q = new THREE.Quaternion().setFromAxisAngle(up, -dx * s).multiply(new THREE.Quaternion().setFromAxisAngle(right, -dy * s))
+    const q = new THREE.Quaternion().setFromAxisAngle(up, -dx * s * (this.settings.invertOrbit ? -1 : 1)).multiply(new THREE.Quaternion().setFromAxisAngle(right, -dy * s))
     c.position.sub(this.pivot).applyQuaternion(q).add(this.pivot)
     c.quaternion.premultiply(q)
     c.up.copy(new THREE.Vector3(0, 1, 0).applyQuaternion(c.quaternion))
@@ -574,7 +580,8 @@ export class NavigationController {
     const c = this.camera
     const e = new THREE.Euler().setFromQuaternion(c.quaternion, 'YXZ')
     const s = this.settings.lookSensitivity
-    e.y -= dx * s
+    // mouse right = turn right (yaw about +Y turns left, hence the minus)
+    e.y -= dx * s * (this.settings.invertTurn ? -1 : 1)
     e.x = THREE.MathUtils.clamp(e.x - dy * s, -1.53, 1.53)
     e.z = 0
     c.quaternion.setFromEuler(e)
@@ -951,6 +958,7 @@ export class NavigationController {
     }
     // walk / fly move only once a transition has landed (both write the camera position)
     if (!this.anim && this.drag?.mode === 'drive') moved = this.turnByDrive(Math.min(frameDt, 0.25)) || moved
+    if (!this.anim && (this.tool === 'walk' || this.tool === 'fly')) moved = this.turnByKeys(Math.min(frameDt, 0.25)) || moved
     if (!this.anim && (this.tool === 'walk' || this.tool === 'fly')) {
       let left = Math.min(frameDt, 0.25)
       while (left > 1e-6) {
@@ -972,17 +980,31 @@ export class NavigationController {
     if (!d || d.mode !== 'drive') return { f: 0, turn: 0 }
     const dead = 6
     const ramp = (px: number, full: number) => Math.sign(px) * Math.min(Math.max(Math.abs(px) - dead, 0) / full, 2)
-    return { f: ramp(d.y - d.lastY, 150), turn: ramp(d.lastX - d.x, 220) }
+    return { f: ramp(d.y - d.lastY, 150), turn: ramp(d.lastX - d.x, 220) } // turn > 0: mouse right of the start = turn right
+  }
+
+  /** Turn in place by `rate` (1 = 90 degrees a second; positive = to the right) for `dt` seconds. */
+  private yawBy(rate: number, dt: number) {
+    const c = this.camera
+    const e = new THREE.Euler().setFromQuaternion(c.quaternion, 'YXZ')
+    // a positive yaw about +Y turns the view to the left
+    e.y -= rate * (this.settings.invertTurn ? -1 : 1) * (Math.PI / 2) * dt
+    e.z = 0
+    c.quaternion.setFromEuler(e)
   }
 
   private turnByDrive(dt: number): boolean {
-    const { turn } = this.driveRates()
-    if (!turn) return this.driveRates().f !== 0
-    const c = this.camera
-    const e = new THREE.Euler().setFromQuaternion(c.quaternion, 'YXZ')
-    e.y += turn * (Math.PI / 2) * dt
-    e.z = 0
-    c.quaternion.setFromEuler(e)
+    const { turn, f } = this.driveRates()
+    if (!turn) return f !== 0
+    this.yawBy(turn, dt)
+    return true
+  }
+
+  /** Walk / fly: the left and right arrow keys turn (Navisworks); A / D step sideways. */
+  private turnByKeys(dt: number): boolean {
+    const turn = (this.keys.has('ArrowRight') ? 1 : 0) - (this.keys.has('ArrowLeft') ? 1 : 0)
+    if (!turn) return false
+    this.yawBy(turn * 0.75, dt)
     return true
   }
 
@@ -1001,7 +1023,7 @@ export class NavigationController {
     const k = this.keys
     const drive = this.driveRates()
     const f = (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0) + drive.f
-    const s = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0)
+    const s = (k.has('KeyD') ? 1 : 0) - (k.has('KeyA') ? 1 : 0)
     return { f, s }
   }
 
