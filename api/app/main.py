@@ -339,21 +339,24 @@ def _write_knowledge(job: Path) -> dict:
 # ------------------------------------------------------------------ routes
 @app.get("/health")
 def health() -> dict[str, Any]:
-    seg3d_ok, scene_ok = False, False
+    seg3d_ok, scene_ok, problems = False, False, {}
     try:
         import seg3d.selectables  # noqa: F401
 
         seg3d_ok = True
-    except ImportError:
-        pass
+    except (ImportError, OSError) as exc:  # OSError: a missing system library under Open3D
+        problems["seg3d"] = str(exc)[:300]
     try:
         import seg3d.scene  # noqa: F401
 
         scene_ok = True
-    except ImportError:
-        pass
-    return {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
-            "claude": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+    except (ImportError, OSError) as exc:
+        problems["voxelmind"] = str(exc)[:300]
+    out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
+           "claude": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+    if problems:
+        out["problems"] = problems
+    return out
 
 
 @app.post("/jobs")

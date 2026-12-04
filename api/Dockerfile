@@ -3,7 +3,7 @@
 FROM python:3.12-slim
 
 # Open3D needs libGL / libgomp even headless
-RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 libusb-1.0-0 libx11-6 \
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libegl1 libglib2.0-0 libgomp1 libusb-1.0-0 libudev1 libx11-6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv/api
