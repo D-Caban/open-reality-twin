@@ -12,6 +12,7 @@ Jobs run in a background thread; clients poll GET /jobs/{id}. Configuration (env
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -319,7 +320,7 @@ def _write_knowledge(job: Path) -> dict:
         (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         vpath.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
         scene_ft = to_imperial(scene)
-    K = build_knowledge(scene_ft)
+    K = build_knowledge(scene_ft, use_owlrl=_use_owlrl())
     name = (scene.get("meta") or {}).get("name", job.name)
     web = web_payload(K, name)
     (job / "knowledge.json").write_text(json.dumps(web, separators=(",", ":")), encoding="utf-8")
@@ -501,20 +502,40 @@ class SparqlRequest(BaseModel):
 @app.post("/jobs/{job_id}/sparql")
 def sparql_job(job_id: str, req: SparqlRequest) -> dict[str, Any]:
     """SPARQL 1.1 over the job's knowledge graph (ontology + instance data), with rdflib."""
-    from .knowledge import ONTOLOGY
-    from .knowledge.rdf import have_rdflib, parse_turtle, sparql
+    from .knowledge.rdf import have_rdflib, sparql
 
     if not have_rdflib():
         raise HTTPException(501, "SPARQL on the server needs rdflib: pip install rdflib owlrl")
     job = _job_dir(job_id)
     if not (job / "knowledge.ttl").exists():
         _write_knowledge(job)
-    data, _ = parse_turtle((job / "knowledge.ttl").read_text(encoding="utf-8"))
-    onto, _ = parse_turtle(ONTOLOGY.read_text(encoding="utf-8"))
+    ttl = job / "knowledge.ttl"
     try:
-        return sparql(data + onto, req.query)
+        return sparql(_reasoned_graph(str(ttl), ttl.stat().st_mtime_ns), req.query)
     except Exception as exc:  # noqa: BLE001 — a bad query is the client's to fix
         raise HTTPException(400, f"SPARQL error: {exc}") from exc
+
+
+@functools.lru_cache(maxsize=8)
+def _reasoned_graph(ttl_path: str, _mtime_ns: int):
+    """Ontology + instance data + OWL 2 RL inferences as an rdflib Graph, so server SPARQL sees what the
+    page sees (?x a ort:Goods, ?rack ort:contains ?load ...). Cached per job and file version."""
+    from .knowledge import ONTOLOGY
+    from .knowledge.rdf import from_rdflib, owlrl_closure, parse_turtle, reason, to_rdflib
+
+    data, _ = parse_turtle(Path(ttl_path).read_text(encoding="utf-8"))
+    onto, _ = parse_turtle(ONTOLOGY.read_text(encoding="utf-8"))
+    if _use_owlrl():
+        g = to_rdflib(set(data) | set(onto))
+        owlrl_closure(g)
+        return to_rdflib(from_rdflib(g))
+    closure, _ = reason(set(data) | set(onto))
+    return to_rdflib(closure)
+
+
+def _use_owlrl() -> bool:
+    """ORT_OWLRL=1: full OWL 2 RL with owlrl (slower) instead of the built-in subset."""
+    return os.environ.get("ORT_OWLRL", "").strip().lower() in ("1", "true", "yes")
 
 
 @app.post("/jobs/{job_id}/ask")

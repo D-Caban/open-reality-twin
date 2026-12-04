@@ -21,7 +21,7 @@ from pathlib import Path
 from . import ONTOLOGY, build_knowledge, turtle, web_payload
 from .graph import to_graphml
 from .instances import add_loads
-from .rdf import parse_turtle, sparql
+from .rdf import parse_turtle, reason, sparql, to_rdflib
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--scene-dir", required=True)
     b.add_argument("--update-scene", action="store_true", help="segment loads and rewrite scene.json, scene_ft.json, voxels.json")
     b.add_argument("--exports", help="where knowledge.ttl, ontology.ttl and knowledge.graphml go (default: the scene dir)")
-    b.add_argument("--postgres", help="PostgreSQL DSN to load (psql must be on PATH)")
+    b.add_argument("--postgres", help="PostgreSQL DSN to load (psycopg 3 if installed, else psql on PATH)")
     b.add_argument("--owlrl", action="store_true", help="use owlrl for the closure (pip install rdflib owlrl)")
     q = sub.add_parser("sparql")
     q.add_argument("--scene-dir", required=True)
@@ -49,7 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "sparql":
         data, _ = parse_turtle((d / "knowledge.ttl").read_text())  # --scene-dir: the folder holding knowledge.ttl
         onto, _ = parse_turtle(ONTOLOGY.read_text())
-        print(json.dumps(sparql(data + onto, a.query), indent=1, default=str))
+        closure, _ = reason(set(data) | set(onto))  # query what the page sees: asserted + inferred
+        print(json.dumps(sparql(to_rdflib(closure), a.query), indent=1, default=str))
         return 0
 
     t0 = time.perf_counter()
@@ -76,8 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         from .postgres import load, sql_script
         labels = [(c, v["label"], True) for c, v in K["vocab"]["classes"].items() if v["label"]]
         labels += [(c, alt, False) for c, v in K["vocab"]["classes"].items() for alt in v["alt"]]
-        load(a.postgres, sql_script(S, K["graph"], K["closure"], K["asserted"], K["findings"], labels))
-        report["postgres"] = "loaded"
+        report["postgres"] = f"loaded with {load(a.postgres, sql_script(S, K['graph'], K['closure'], K['asserted'], K['findings'], labels))}"
     report.update({"graph": K["graph_stats"], "reasoning": K["reasoning"], "reasoner": K["reasoner"], "rule_engine": K["rule_engine"],
                    "findings": len(K["findings"]), "knowledge_json_kb": round((d / "knowledge.json").stat().st_size / 1024),
                    "seconds": round(time.perf_counter() - t0, 2)})

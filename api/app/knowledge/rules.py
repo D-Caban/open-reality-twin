@@ -21,13 +21,13 @@ def thresholds() -> dict[str, float]:
 
 def facts(G: nx.MultiDiGraph) -> dict[str, list[dict]]:
     """The facts the rules read, from the graph."""
-    out: dict[str, list[dict]] = {"object": [], "over": [], "in-aisle": [], "aisle": []}
+    out: dict[str, list[dict]] = {"element": [], "over": [], "in-aisle": [], "aisle": []}
     host = {u: v for u, v, k in G.edges(keys=True) if k in ("storedIn", "on")}
     kind = {u: ("rack" if k == "storedIn" else "pallet") for u, v, k in G.edges(keys=True) if k in ("storedIn", "on")}
     for n, d in G.nodes(data=True):
         if "className" not in d:
             continue
-        out["object"].append({"id": n, "class": d["className"], "bottom": d.get("bottomFt", 0.0), "top": d.get("topFt", 0.0),
+        out["element"].append({"id": n, "class": d["className"], "bottom": d.get("bottomFt", 0.0), "top": d.get("topFt", 0.0),
                               "height": d.get("heightFt", 0.0), "host": host.get(n, "none"), "kind": kind.get(n, "none"),
                               "utilization": d.get("utilization", -1.0) if d.get("utilization") is not None else -1.0,
                               "stray": bool(d.get("strayFromSystem"))})
@@ -80,14 +80,14 @@ def run_rules(G: nx.MultiDiGraph) -> tuple[list[dict], str]:
 
 def _python_rules(F: dict[str, list[dict]]) -> list[dict]:
     t = thresholds()
-    objs = {o["id"]: o for o in F["object"]}
+    objs = {o["id"]: o for o in F["element"]}
     out: list[dict] = []
 
     def add(rule, about, severity, message, other="none"):
         out.append({"rule": rule, "about": about, "other": other, "severity": severity, "message": message})
 
-    loads_on = {o["host"] for o in F["object"] if o["class"] == "load"}
-    for o in F["object"]:
+    loads_on = {o["host"] for o in F["element"] if o["class"] == "load"}
+    for o in F["element"]:
         u = o["utilization"]
         if o["class"] == "rack" and u >= t["near-capacity"]:
             add("rack-near-capacity", o["id"], "warning", f"{o['id']} is {round(100 * u)}% full")

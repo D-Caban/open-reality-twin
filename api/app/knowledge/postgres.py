@@ -1,4 +1,4 @@
-"""Load the knowledge graph into PostgreSQL (schema `ort`), through the psql client: no Python driver needed.
+"""Load the knowledge graph into PostgreSQL (schema `ort`): with psycopg 3 when installed, else the psql client.
 
 Tables: objects (one row per segmented object, with its box in feet, holder, slot and travel distance),
 triples (every asserted and inferred RDF triple, numeric objects also as numbers), findings (the rules'),
@@ -14,6 +14,8 @@ class_labels (the ontology's labels and synonyms). Views and functions:
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 
 from .rdf import Lit
@@ -97,18 +99,53 @@ def sql_script(S: dict, G, triples_all: set, asserted: set, findings: list[dict]
             + POST)
 
 
+def driver() -> str:
+    """'psycopg' (psycopg 3, pip install "psycopg[binary]") when installed, else 'psql' (the command-line client).
+    ORT_PG_DRIVER=psql forces the client."""
+    if os.environ.get("ORT_PG_DRIVER", "").strip().lower() != "psql":
+        try:
+            import psycopg  # noqa: F401
+            return "psycopg"
+        except ImportError:
+            pass
+    return "psql"
+
+
+_COPY = re.compile(r"^(copy [^\n]+ from stdin);\n(.*?)\n\\\.\n", re.DOTALL | re.MULTILINE)
+
+
 def load(dsn: str, script: str) -> str:
-    """Run the script with psql against `dsn`; returns psql's output."""
-    r = subprocess.run(["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", "-"], input=script, text=True, capture_output=True)
-    if r.returncode:
-        raise RuntimeError(f"psql failed: {r.stderr.strip()[:2000]}")
-    return r.stdout
+    """Run the load script against `dsn` in one transaction; returns the driver used."""
+    if driver() == "psql":
+        r = subprocess.run(["psql", dsn, "-v", "ON_ERROR_STOP=1", "-1", "-q", "-f", "-"], input=script, text=True, capture_output=True)
+        if r.returncode:
+            raise RuntimeError(f"psql failed: {r.stderr.strip()[:2000]}")
+        return "psql"
+    import psycopg
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:  # commits on success, rolls back on error
+        pos = 0
+        for m in _COPY.finditer(script):
+            if script[pos:m.start()].strip():
+                cur.execute(script[pos:m.start()])
+            with cur.copy(m.group(1)) as cp:
+                if m.group(2):
+                    cp.write(m.group(2) + "\n")
+            pos = m.end()
+        if script[pos:].strip():
+            cur.execute(script[pos:])
+    return "psycopg"
 
 
 def query(dsn: str, sql: str) -> list[dict]:
-    """Rows as dicts (psql's JSON aggregation), for checks and the CLI."""
-    r = subprocess.run(["psql", dsn, "-At", "-v", "ON_ERROR_STOP=1", "-c", f"select coalesce(json_agg(q), '[]') from ({sql}) q"],
-                       text=True, capture_output=True)
-    if r.returncode:
-        raise RuntimeError(r.stderr.strip())
-    return json.loads(r.stdout or "[]")
+    """Rows as dicts (PostgreSQL's JSON aggregation, so both drivers give identical values)."""
+    wrapped = f"select coalesce(json_agg(q), '[]') from ({sql}) q"
+    if driver() == "psql":
+        r = subprocess.run(["psql", dsn, "-At", "-v", "ON_ERROR_STOP=1", "-c", wrapped], text=True, capture_output=True)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip())
+        return json.loads(r.stdout or "[]")
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        return conn.execute(wrapped).fetchone()[0]

@@ -92,11 +92,13 @@ def build_knowledge(S: dict, use_owlrl: bool = False) -> dict:
     data = graph_triples(G, findings)
     asserted = set(onto) | data
     if use_owlrl and have_rdflib():
-        from .rdf import owlrl_closure, to_rdflib  # full OWL 2 RL with owlrl
+        from .rdf import from_rdflib, owlrl_closure, to_rdflib  # full OWL 2 RL with owlrl
         g = to_rdflib(asserted)
         owlrl_closure(g)
         reasoner = "owlrl (OWL 2 RL)"
-        closure, rs = asserted, {"asserted": len(asserted), "total": len(g), "inferred": len(g) - len(asserted)}
+        closure = from_rdflib(g) | asserted
+        closure = {t for t in closure if not (t[1] == TYPE and str(t[2]).startswith("_:"))}  # as the built-in reasoner
+        rs = {"asserted": len(asserted), "total": len(closure), "inferred": len(closure - asserted)}
     else:
         closure, rs = reason(asserted)
         reasoner = "built-in OWL 2 RL subset"

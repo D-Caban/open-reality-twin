@@ -10,9 +10,11 @@ scipy>=1.10
 #   pip install -e "../../Segmentation_Multi-Order-RANSAC-DBSCAN[all]"
 # (after PR #4 merges, drop "@mep-segmentation"). Open3D on Linux may need:
 #   export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"
-# knowledge graph (app/knowledge): networkx is required; the rest are optional upgrades of built-in fallbacks
+# knowledge graph (app/knowledge). Each engine below replaces a built-in fallback automatically when installed;
+# all four paths are covered by tests/test_knowledge.py (tested with the versions in brackets, Python 3.13).
 networkx>=3.2
-# rdflib>=7.0     # SPARQL 1.1 on the server (POST /jobs/{id}/sparql) and `python -m app.knowledge sparql`
-# owlrl>=6.0      # full OWL 2 RL closure (`build --owlrl`) instead of the built-in subset
-# clipspy>=1.0    # the CLIPS engine for rules.clp (PyCLIPS is Python 2 only); rules.py runs them otherwise
-# PostgreSQL: `build --postgres DSN` loads through the psql client, no Python driver needed
+rdflib>=7.0          # [7.6.0] SPARQL 1.1 on the server (POST /jobs/{id}/sparql) and `python -m app.knowledge sparql`
+owlrl>=7.0           # [7.6.2] full OWL 2 RL closure: `build --owlrl`, or ORT_OWLRL=1 for the API
+clipspy>=1.0         # [1.0.6] the CLIPS 6.4 engine for rules.clp (PyCLIPS is Python 2 only)
+psycopg[binary]>=3.2 # [3.3.9] PostgreSQL driver for `build --postgres DSN` (else the psql client; ORT_PG_DRIVER=psql forces it)
+# spatial reasoning, splat / voxel and BIM tooling, installed and smoke-tested: requirements-spatial.txt

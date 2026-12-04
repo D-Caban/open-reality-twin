@@ -215,11 +215,13 @@ count, relate and reason over.
    symmetric, domains and ranges), synonyms as `skos:altLabel` (a *crate*, *box* or *carton* is an `ort:Load`), and defined
    classes such as `ort:LoadedPallet ≡ Pallet ⊓ ∃supports.Load` and `ort:OccupiedSlot`.
 4. **RDF and reasoning** (`rdf.py`): the graph as triples, the OWL 2 RL closure materialized (built in, or `owlrl` with
-   `--owlrl`), Turtle out; with **rdflib** installed, SPARQL on the server (`POST /jobs/{id}/sparql`) and on the command line.
+   `--owlrl` / `ORT_OWLRL=1`), Turtle out; with **rdflib** installed, SPARQL on the server (`POST /jobs/{id}/sparql`) and on
+   the command line, both over the reasoned graph (so `?x a ort:Goods` matches every load, as in the page). The built-in
+   subset infers nothing owlrl does not, and misses no site facts owlrl finds (`tests/test_knowledge.py`).
 5. **Expert rules** (`rules.clp`, CLIPS): rack capacity, empty pallets, sprinkler clearance to storage, tall floor stacks,
    obstructions in aisles, aisle headroom, stray MEP parts. They run in CLIPS with **clipspy** installed (the maintained
    binding; PyCLIPS is Python 2 only), and otherwise in Python with the thresholds read from `rules.clp`.
-6. **PostgreSQL** (`postgres.py`, through `psql`): tables of objects, triples (asserted and inferred), findings and labels;
+6. **PostgreSQL** (`postgres.py`, with **psycopg 3** when installed, else the `psql` client): tables of objects, triples (asserted and inferred), findings and labels;
    views `ort.class_counts`, `ort.class_tree` (a recursive CTE), `ort.load_locations`, and `ort.count_of('crates')`.
 
 ```bash
@@ -229,7 +231,8 @@ python -m app.knowledge build --scene-dir ../web/public/samples/warehouse --upda
 python -m app.knowledge sql --postgres postgresql://user:pass@localhost/db "select * from ort.count_of('crates')"
 python -m app.knowledge sparql --scene-dir ../samples/warehouse-knowledge \
     "SELECT ?rack (COUNT(?l) AS ?n) WHERE { ?l a ort:Load ; ort:storedIn ?rack } GROUP BY ?rack"   # needs rdflib
-python -m pytest tests/test_knowledge.py -q          # ORT_TEST_PG=<dsn> also tests PostgreSQL
+python -m pytest tests/ -q                            # ORT_TEST_PG=<dsn> also tests PostgreSQL (psycopg and psql)
+pip install -r requirements-spatial.txt               # splat / voxel / SHACL / Oxigraph / IFC / MCP stack (see the file)
 ```
 
 The API builds the same for every uploaded scan. In the page, **Knowledge graph** (left keys) lists the rule findings and

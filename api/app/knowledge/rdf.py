@@ -463,6 +463,49 @@ def owlrl_closure(g) -> None:
     owlrl.DeductiveClosure(owlrl.OWLRL_Semantics).expand(g)
 
 
+_REFLEXIVE_NOISE = {"owl:sameAs", "owl:equivalentClass", "owl:equivalentProperty", SUBCLASS, SUBPROP}
+
+
+def from_rdflib(g) -> set[Triple]:
+    """The rdflib Graph back as this module's triples, minus OWL 2 RL bookkeeping.
+
+    owlrl works in generalized RDF, so its closure also holds literal-subject triples and the reflexive
+    axioms (x owl:sameAs x, C subClassOf C ...). Those say nothing about the site and are dropped, along with
+    rdf:type owl:Thing, so the result is comparable with the built-in reasoner's closure.
+    """
+    import rdflib
+
+    by_ns = sorted(((ns, p) for p, ns in PREFIXES.items()), key=lambda x: -len(x[0]))
+
+    def name(u) -> str:
+        u = str(u)
+        for ns, p in by_ns:
+            if u.startswith(ns) and re.fullmatch(r"[\w.-]*", u[len(ns):]):
+                return f"{p}:{u[len(ns):]}"
+        return f"<{u}>"
+
+    def term(t):
+        if isinstance(t, rdflib.BNode):
+            return f"_:{t}"
+        if isinstance(t, rdflib.Literal):
+            if t.language:
+                return Lit(str(t), None, t.language)
+            dt = name(t.datatype) if t.datatype else None
+            v = t.toPython()
+            return Lit(str(t) if isinstance(v, rdflib.Literal) else v, None if dt == "xsd:string" else dt)
+        return name(t)
+
+    out: set[Triple] = set()
+    for s, p, o in g:
+        if isinstance(s, rdflib.Literal):
+            continue
+        S, P, O = term(s), term(p), term(o)
+        if (P in _REFLEXIVE_NOISE and S == O) or (P == TYPE and O == "owl:Thing"):
+            continue
+        out.add((S, P, O))
+    return out
+
+
 def iter_terms(triples: Iterable[Triple]) -> Iterator[object]:
     for t in triples:
         yield from t

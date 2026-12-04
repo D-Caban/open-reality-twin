@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import shutil
@@ -87,14 +88,55 @@ def test_turtle_round_trip_and_web_payload(K):
 
 
 @pytest.mark.skipif(not os.environ.get("ORT_TEST_PG") or not shutil.which("psql"), reason="set ORT_TEST_PG to a PostgreSQL DSN")
-def test_postgres(K, scenes):
-    from app.knowledge.postgres import load, query, sql_script
+@pytest.mark.parametrize("drv", ["psycopg", "psql"])
+def test_postgres(K, scenes, drv, monkeypatch):
+    if drv == "psycopg":
+        pytest.importorskip("psycopg")
+    monkeypatch.setenv("ORT_PG_DRIVER", drv)
+    from app.knowledge.postgres import driver, load, query, sql_script
+
+    assert driver() == drv
 
     labels = [(c, v["label"], True) for c, v in K["vocab"]["classes"].items() if v["label"]]
     labels += [(c, a, False) for c, v in K["vocab"]["classes"].items() for a in v["alt"]]
     dsn = os.environ["ORT_TEST_PG"]
-    load(dsn, sql_script(scenes[1], K["graph"], K["closure"], K["asserted"], K["findings"], labels))
+    assert load(dsn, sql_script(scenes[1], K["graph"], K["closure"], K["asserted"], K["findings"], labels)) == drv
     assert query(dsn, "select n from ort.count_of('crates')") == [{"n": 337}]
     assert query(dsn, "select count(*) as n from ort.load_locations where host = 'R2' and level = 3") == [{"n": 28}]
     tree = [r["ancestor"] for r in query(dsn, "select ancestor from ort.class_tree where class = 'ort:Load' order by depth")]
     assert tree[:2] == ["ort:Goods", "ort:PhysicalObject"]
+
+
+# --------------------------------------------------------------- optional engines (run when installed)
+@pytest.mark.skipif(importlib.util.find_spec("clips") is None, reason="pip install clipspy")
+def test_clips_engine_matches_python_rules(K):
+    from app.knowledge.rules import run_rules
+
+    found, engine = run_rules(K["graph"])
+    assert engine == "clips"
+    assert found == _python_rules(facts(K["graph"]))
+
+
+@pytest.mark.skipif(importlib.util.find_spec("owlrl") is None, reason="pip install rdflib owlrl")
+def test_owlrl_closure_contains_builtin_closure(K, scenes):
+    full = build_knowledge(scenes[1], use_owlrl=True)
+    assert full["reasoner"].startswith("owlrl")
+    assert K["closure"] <= full["closure"]  # the built-in subset never infers what full OWL 2 RL does not
+    assert full["reasoning"]["inferred"] >= K["reasoning"]["inferred"] > 0
+    # owlrl's generalized-RDF bookkeeping is dropped
+    assert not any(p == "owl:sameAs" and s == o for s, p, o in full["closure"])
+    web = web_payload(full, "warehouse")
+    assert web["stats"]["inferred"] > 0
+
+
+@pytest.mark.skipif(importlib.util.find_spec("rdflib") is None, reason="pip install rdflib")
+def test_server_sparql_sees_inferences(tmp_path, K):
+    from app.main import _reasoned_graph
+    from app.knowledge.rdf import sparql
+
+    ttl = tmp_path / "knowledge.ttl"
+    ttl.write_text(turtle(K, "warehouse"))
+    g = _reasoned_graph(str(ttl), ttl.stat().st_mtime_ns)
+    n = sparql(g, "SELECT (COUNT(?x) AS ?n) WHERE { ?x a ort:Goods }")["rows"][0]["n"]
+    assert n == 337
+    assert sparql(g, "ASK { site:R1 ort:contains site:L1 }") == {"boolean": True}
