@@ -96,6 +96,14 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `ORT_DATA_DIR` | `api/data` | Job storage |
 | `ANTHROPIC_API_KEY` / `VOXELMIND_MODEL` | — / `claude-sonnet-5-5` | Claude for Q&A (optional) |
 
+### Deploy (Vercel)
+
+The Vercel project `open-reality-twin` builds `web/` (root directory `web`, `web/vercel.json`) from `main`. On its own
+the deployed viewer runs everything that works in the page: the sample warehouse, the voxel model, navigation, search,
+clash tests, the knowledge graph and Q&A with the built-in tools. Uploads, segmentation and deliverables need the
+Python API (Open3D): run it anywhere (`./run.sh`, a VM or a container) and set `VITE_API_URL` on the Vercel project to
+its HTTPS URL, and `ORT_ALLOWED_ORIGINS` on the API to the Vercel domain.
+
 ### 2. Web app
 
 ```bash
