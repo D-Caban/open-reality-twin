@@ -213,7 +213,9 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
             try:
                 from seg3d.scene import build_scene_from_selectables
 
-                scene, _ = build_scene_from_selectables(out_dir, include_voxels=False)
+                # labels transferred to the full-resolution cloud: the export is downsampled and
+                # outlier-filtered, which strips thin MEP (hanger rods, sprinkler heads, conduit)
+                scene, _ = build_scene_from_selectables(out_dir, points=source, include_voxels=False)
                 (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
             except Exception as exc:  # noqa: BLE001 — segmentation is still useful without Q&A
                 scene_error = f"Scene graph failed: {exc}"
