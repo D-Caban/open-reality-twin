@@ -1,609 +1,390 @@
-import { useEffect, useMemo, useRef } from 'react'
-import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
+/**
+ * 3-D viewer: voxel model and / or point cloud, lit like an outdoor model (sky, sun shadows, ambient
+ * occlusion, filmic tone mapping), with Navisworks-style navigation (toolbar, ViewCube, walk / fly HUD).
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
 import type { PlyCloud } from '../lib/ply'
-import type { Box, SegObject } from '../lib/api'
-import { objectAtPoint } from '../lib/pick'
+import { NavigationController, type NavSettings, type Tool } from '../nav/NavigationController'
+import { SpatialIndex } from '../nav/SpatialIndex'
+import { NavHud, NavSettingsPanel, NavToolbar } from '../nav/NavToolbar'
+import { ViewCube } from '../nav/ViewCube'
+import { PointLayer } from '../viewer/PointLayer'
+import type { ColourMode, VoxelModel } from '../viewer/VoxelModel'
+import { ftIn } from '../lib/units'
 
-export type NavMode = 'examine' | 'walk'
+/** Index payloads: segmented objects (point cloud) as is, scene-graph objects (voxel model) offset. */
+export const SCENE_BASE = 1 << 24
+export type Pick = { kind: 'seg' | 'scene'; index: number } | null
+export const decodePayload = (p: number): Pick =>
+  p < 0 ? null : p >= SCENE_BASE ? { kind: 'scene', index: p - SCENE_BASE } : { kind: 'seg', index: p }
 
-type Props = {
+/** ?quality=low: one device pixel per CSS pixel (software rendering, tests, weak GPUs) */
+const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('quality') === 'low'
+
+export type ViewerProps = {
   cloud: PlyCloud | null
-  objects: SegObject[]
-  selected: SegObject | null
   pointObjectIndex: Int32Array | null
-  heightMin: number
-  heightMax: number
-  heightFilterOn: boolean
-  navMode: NavMode
-  onSelectObject: (obj: SegObject | null) => void
-  /** Answer highlights (already oriented to Y-up world space) */
-  highlightBoxes?: Box[]
-  highlightMarkers?: number[][]
+  voxels: VoxelModel | null
+  showPoints: boolean
+  showModel: boolean
+  colourMode: ColourMode
+  edges: boolean
+  sky: boolean
+  section: { on: boolean; min: number; max: number }
+  /** sun shadows (off for weak GPUs / very large models) */
+  shadows: boolean
+  /** selected segmented object (point cloud) */
+  selectedSeg: number | null
+  /** selected scene objects (voxel model) */
+  selectedScene: number[]
+  /** MEP system colour of a scene object, or null */
+  systemColour: (obj: number) => string | null
+  selectionBoxes: THREE.Box3[]
+  highlightBoxes: THREE.Box3[]
+  highlightMarkers: THREE.Vector3[]
+  objectBounds: (pick: Pick) => THREE.Box3 | null
+  onPick: (pick: Pick, mods: { shift: boolean; ctrl: boolean }) => void
 }
 
-const CLICK_PX = 5
-const LOOK_SENS = 0.002
-const WORLD_UP = new THREE.Vector3(0, 1, 0)
+type Built = { index: SpatialIndex | null; ms: number }
 
-function sceneSize(cloud: PlyCloud) {
-  const { min, max } = cloud.bbox
-  return {
-    size: new THREE.Vector3(max[0] - min[0], max[1] - min[1], max[2] - min[2]),
-    center: new THREE.Vector3(
-      (min[0] + max[0]) / 2,
-      (min[1] + max[1]) / 2,
-      (min[2] + max[2]) / 2,
-    ),
-    floorY: min[1],
-    radius: Math.max(
-      Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.5,
-      1,
-    ),
+function buildIndex(cloud: PlyCloud | null, showPoints: boolean, pointObjectIndex: Int32Array | null, voxels: VoxelModel | null, showModel: boolean): Built {
+  const t0 = performance.now()
+  const useVox = voxels && showModel
+  const useCloud = cloud && showPoints
+  if (!useVox && !useCloud) return { index: null, ms: 0 }
+  let index: SpatialIndex
+  if (useVox) {
+    const b = voxels.bounds()
+    if (useCloud) b.expandByPoint(new THREE.Vector3(...cloud.bbox.min)).expandByPoint(new THREE.Vector3(...cloud.bbox.max))
+    const cell = Math.max(voxels.voxelSize, 0.05)
+    index = new SpatialIndex(cell, b.min.clone().subScalar(cell * 4))
+    const pay = new Int32Array(voxels.count)
+    for (let v = 0; v < voxels.count; v++) pay[v] = voxels.obj[v] >= 0 ? SCENE_BASE + voxels.obj[v] : -1
+    index.addCubes(voxels.centres(), voxels.count, voxels.voxelSize, pay)
+    if (useCloud) index.addPositions(cloud.positions, cloud.count, pointObjectIndex ?? new Int32Array(cloud.count).fill(-1))
+  } else {
+    const bbox = new THREE.Box3(new THREE.Vector3(...cloud!.bbox.min), new THREE.Vector3(...cloud!.bbox.max))
+    index = SpatialIndex.fromPositions(cloud!.positions, cloud!.count, {
+      bbox, payload: pointObjectIndex ?? new Int32Array(cloud!.count).fill(-1),
+    })
   }
+  return { index, ms: performance.now() - t0 }
 }
 
-function FitCamera({ cloud, navMode }: { cloud: PlyCloud; navMode: NavMode }) {
-  const { camera } = useThree()
-  useEffect(() => {
-    const { size, center, floorY, radius } = sceneSize(cloud)
-    const cam = camera as THREE.PerspectiveCamera
-    cam.up.copy(WORLD_UP)
-    cam.near = Math.max(radius / 2000, 0.01)
-    cam.far = Math.max(radius * 80, 500)
-
-    if (navMode === 'walk') {
-      const eye = Math.min(Math.max(size.y * 0.12, 1.5), Math.max(size.y * 0.35, 1.6))
-      const back = Math.max(size.z * 0.35, radius * 0.2)
-      cam.position.set(center.x, floorY + eye, center.z + back)
-      cam.lookAt(center.x, floorY + eye, center.z)
-    } else {
-      const dist = Math.max(radius * 1.35, size.length() * 0.55)
-      cam.position.set(center.x + dist * 0.55, center.y + dist * 0.4, center.z + dist * 0.75)
-      cam.lookAt(center)
-    }
-    cam.updateProjectionMatrix()
-  }, [camera, cloud, navMode])
-  return null
+function skyTexture(): THREE.Texture {
+  const c = document.createElement('canvas')
+  c.width = 2
+  c.height = 256
+  const g = c.getContext('2d')!
+  const gr = g.createLinearGradient(0, 0, 0, 256)
+  gr.addColorStop(0, '#6f9cc9')
+  gr.addColorStop(0.5, '#c4d6e6')
+  gr.addColorStop(1, '#e8e3d8')
+  g.fillStyle = gr
+  g.fillRect(0, 0, 2, 256)
+  const t = new THREE.CanvasTexture(c)
+  t.colorSpace = THREE.SRGBColorSpace
+  return t
 }
 
-function PickThreshold({ cloud }: { cloud: PlyCloud }) {
-  const { raycaster } = useThree()
-  useEffect(() => {
-    const { radius } = sceneSize(cloud)
-    raycaster.params.Points = { threshold: Math.max(radius * 0.008, 0.04) }
-  }, [cloud, raycaster])
-  return null
+type WorldProps = ViewerProps & {
+  built: Built
+  onController: (ctl: NavigationController | null) => void
+  ctlRef: React.RefObject<NavigationController | null>
+  readout: React.RefObject<HTMLDivElement | null>
 }
 
-/**
- * Examine / orbit: left-drag pan, right-drag orbit around target, wheel zoom to target.
- * No default left-orbit (avoids awkward X-spin).
- */
-function ExamineControls({ cloud }: { cloud: PlyCloud }) {
-  const { camera, gl } = useThree()
-  const target = useRef(new THREE.Vector3())
-  const spherical = useRef(new THREE.Spherical())
-  const dragging = useRef<'pan' | 'orbit' | null>(null)
-  const panOffset = useRef(new THREE.Vector3())
-  const right = useRef(new THREE.Vector3())
-  const up = useRef(new THREE.Vector3())
-  const offset = useRef(new THREE.Vector3())
+function World(props: WorldProps) {
+  const { camera, gl, scene } = useThree()
+  const { cloud, voxels, built, section, sky } = props
+  const live = useRef(props)
+  live.current = props
+  const lastMove = useRef(0)
+  const homeKey = useRef('')
 
-  const applySpherical = () => {
-    const cam = camera
-    offset.current.setFromSpherical(spherical.current)
-    cam.position.copy(target.current).add(offset.current)
-    cam.up.copy(WORLD_UP)
-    cam.lookAt(target.current)
-  }
-
+  // ------------------------------------------------------------ controller
   useEffect(() => {
-    const { center, radius } = sceneSize(cloud)
-    target.current.copy(center)
-    offset.current.copy(camera.position).sub(target.current)
-    if (offset.current.lengthSq() < 1e-6) {
-      offset.current.set(radius, radius * 0.45, radius)
-    }
-    spherical.current.setFromVector3(offset.current)
-    spherical.current.makeSafe()
-    applySpherical()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- init from FitCamera pose
-  }, [cloud, camera])
-
-  useEffect(() => {
-    const el = gl.domElement
-    el.style.touchAction = 'none'
-    el.tabIndex = 0
-
-    const isTypingTarget = (t: EventTarget | null) =>
-      t instanceof HTMLInputElement ||
-      t instanceof HTMLTextAreaElement ||
-      t instanceof HTMLSelectElement ||
-      (t instanceof HTMLElement && t.isContentEditable)
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.button === 0) dragging.current = 'pan'
-      else if (e.button === 2) dragging.current = 'orbit'
-      else return
-      el.focus()
-      try {
-        el.setPointerCapture(e.pointerId)
-      } catch {
-        /* ignore */
-      }
-    }
-    const endDrag = (e: PointerEvent) => {
-      if (e.button === 0 || e.button === 2 || dragging.current) {
-        dragging.current = null
-        try {
-          el.releasePointerCapture(e.pointerId)
-        } catch {
-          /* ignore */
+    const ctl = new NavigationController(camera as THREE.PerspectiveCamera, gl.domElement, {
+      onSelect: (hit, mods) => live.current.onPick(hit ? decodePayload(hit.payload) : null, mods),
+      objectBounds: (payload) => live.current.objectBounds(decodePayload(payload)),
+      selectionBounds: () => {
+        const b = new THREE.Box3()
+        live.current.selectionBoxes.forEach((x) => b.union(x))
+        return b.isEmpty() ? null : b
+      },
+      onChange: () => { lastMove.current = performance.now() },
+    })
+    props.ctlRef.current = ctl
+    props.onController(ctl)
+    const w = window as unknown as Record<string, unknown>
+    w.__nav = {
+      ctl,
+      state: () => ctl.getState(),
+      index: () => {
+        const ix = ctl.index
+        return ix ? { cell: ix.cell, cells: ix.size, bounds: [ix.bounds.min.toArray(), ix.bounds.max.toArray()], buildMs: live.current.built.ms } : null
+      },
+      /** hide / show drawn geometry without touching navigation (software-WebGL tests) */
+      setDrawn: (on: boolean) => {
+        for (const name of ['voxel-model', 'point-cloud']) {
+          const o = scene.getObjectByName(name)
+          if (!o) continue
+          if (!on) { o.userData.wasVisible = o.visible; o.visible = false } else if (o.userData.wasVisible !== undefined) o.visible = o.userData.wasVisible
         }
-      }
+      },
+      project: (p: number[]) => {
+        const v = new THREE.Vector3(...p).project(camera)
+        const r = gl.domElement.getBoundingClientRect()
+        return [r.left + ((v.x + 1) / 2) * r.width, r.top + ((1 - v.y) / 2) * r.height, v.z]
+      },
     }
-    const onPointerMove = (e: PointerEvent) => {
-      const mode = dragging.current
-      if (!mode) return
-      const dist = Math.max(spherical.current.radius, 0.5)
-
-      if (mode === 'orbit') {
-        spherical.current.theta -= e.movementX * 0.005
-        spherical.current.phi -= e.movementY * 0.005
-        spherical.current.phi = Math.max(0.08, Math.min(Math.PI - 0.08, spherical.current.phi))
-        spherical.current.makeSafe()
-        applySpherical()
-        return
-      }
-
-      // Pan in camera plane
-      const panSpeed = (dist / Math.max(el.clientHeight, 1)) * 1.35
-      camera.matrix.extractBasis(right.current, up.current, offset.current)
-      panOffset.current
-        .set(0, 0, 0)
-        .addScaledVector(right.current, -e.movementX * panSpeed)
-        .addScaledVector(up.current, e.movementY * panSpeed)
-      target.current.add(panOffset.current)
-      camera.position.add(panOffset.current)
-      // Keep spherical in sync with new target
-      offset.current.copy(camera.position).sub(target.current)
-      spherical.current.setFromVector3(offset.current)
-    }
-    const onWheel = (e: WheelEvent) => {
-      if (isTypingTarget(e.target)) return
-      e.preventDefault()
-      const factor = Math.exp(e.deltaY * 0.0012)
-      spherical.current.radius = Math.min(
-        Math.max(spherical.current.radius * factor, sceneSize(cloud).radius * 0.02),
-        sceneSize(cloud).radius * 40,
-      )
-      applySpherical()
-    }
-    const onContextMenu = (e: Event) => e.preventDefault()
-
-    el.addEventListener('pointerdown', onPointerDown)
-    el.addEventListener('pointerup', endDrag)
-    el.addEventListener('pointercancel', endDrag)
-    el.addEventListener('pointermove', onPointerMove)
-    el.addEventListener('wheel', onWheel, { passive: false })
-    el.addEventListener('contextmenu', onContextMenu)
     return () => {
-      el.removeEventListener('pointerdown', onPointerDown)
-      el.removeEventListener('pointerup', endDrag)
-      el.removeEventListener('pointercancel', endDrag)
-      el.removeEventListener('pointermove', onPointerMove)
-      el.removeEventListener('wheel', onWheel)
-      el.removeEventListener('contextmenu', onContextMenu)
+      ctl.dispose()
+      props.ctlRef.current = null
+      props.onController(null)
     }
-  }, [camera, cloud, gl])
-
-  return null
-}
-
-/** Navisworks-style walk / feet mode. */
-function WalkControls({ cloud }: { cloud: PlyCloud }) {
-  const { camera, gl } = useThree()
-  const keys = useRef(new Set<string>())
-  const lookDrag = useRef(false)
-  const fly = useRef(false)
-  const euler = useRef(new THREE.Euler(0, 0, 0, 'YXZ'))
-  const forward = useRef(new THREE.Vector3())
-  const right = useRef(new THREE.Vector3())
-  const baseSpeed = useRef(1)
-  const speedScale = useRef(1)
-
-  useEffect(() => {
-    const { radius, size } = sceneSize(cloud)
-    baseSpeed.current = Math.max(Math.min(radius * 0.35, size.x * 0.4, size.z * 0.4), 2)
-    euler.current.setFromQuaternion(camera.quaternion, 'YXZ')
-  }, [cloud, camera])
-
-  useEffect(() => {
-    const el = gl.domElement
-    el.style.touchAction = 'none'
-    el.tabIndex = 0
-    camera.up.copy(WORLD_UP)
-
-    const isTypingTarget = (t: EventTarget | null) =>
-      t instanceof HTMLInputElement ||
-      t instanceof HTMLTextAreaElement ||
-      t instanceof HTMLSelectElement ||
-      (t instanceof HTMLElement && t.isContentEditable)
-
-    const syncEuler = () => {
-      euler.current.setFromQuaternion(camera.quaternion, 'YXZ')
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target)) return
-      keys.current.add(e.code)
-      if (e.code === 'Space') e.preventDefault()
-      if (e.code === 'KeyF' && !e.repeat) fly.current = !fly.current
-      if (e.code === 'KeyL' && !e.repeat) {
-        if (document.pointerLockElement === el) document.exitPointerLock()
-        else {
-          syncEuler()
-          void el.requestPointerLock()
-        }
-      }
-    }
-    const onKeyUp = (e: KeyboardEvent) => {
-      keys.current.delete(e.code)
-    }
-
-    const onPointerDown = (e: PointerEvent) => {
-      // Walk look: right-drag or left-drag (left click without move still selects)
-      if (e.button === 0 || e.button === 2) {
-        lookDrag.current = true
-        syncEuler()
-        el.focus()
-        try {
-          el.setPointerCapture(e.pointerId)
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    const endLook = (e: PointerEvent) => {
-      if (e.button === 0 || e.button === 2 || lookDrag.current) {
-        lookDrag.current = false
-        try {
-          el.releasePointerCapture(e.pointerId)
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    const onPointerMove = (e: PointerEvent) => {
-      const locked = document.pointerLockElement === el
-      if (!lookDrag.current && !locked) return
-      if (!locked && Math.abs(e.movementX) + Math.abs(e.movementY) < 0.5) return
-      euler.current.y -= e.movementX * LOOK_SENS
-      euler.current.x -= e.movementY * LOOK_SENS
-      const lim = Math.PI / 2 - 0.05
-      euler.current.x = Math.max(-lim, Math.min(lim, euler.current.x))
-      euler.current.z = 0
-      camera.up.copy(WORLD_UP)
-      camera.quaternion.setFromEuler(euler.current)
-    }
-    const onContextMenu = (e: Event) => e.preventDefault()
-    const look = new THREE.Vector3()
-    const onWheel = (e: WheelEvent) => {
-      if (isTypingTarget(e.target)) return
-      e.preventDefault()
-      if (e.ctrlKey || e.metaKey) {
-        const next = speedScale.current * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
-        speedScale.current = Math.min(10, Math.max(0.12, next))
-        return
-      }
-      camera.getWorldDirection(look)
-      const distance =
-        baseSpeed.current *
-        speedScale.current *
-        0.22 *
-        Math.sign(-e.deltaY || 0) *
-        Math.min(3, Math.max(0.35, Math.abs(e.deltaY) / 100))
-      if (distance !== 0) camera.position.addScaledVector(look, distance)
-    }
-    const onLockChange = () => {
-      if (document.pointerLockElement === el) syncEuler()
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-    window.addEventListener('keyup', onKeyUp)
-    el.addEventListener('pointerdown', onPointerDown)
-    el.addEventListener('pointerup', endLook)
-    el.addEventListener('pointercancel', endLook)
-    el.addEventListener('pointermove', onPointerMove)
-    el.addEventListener('contextmenu', onContextMenu)
-    el.addEventListener('wheel', onWheel, { passive: false })
-    document.addEventListener('pointerlockchange', onLockChange)
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('keyup', onKeyUp)
-      el.removeEventListener('pointerdown', onPointerDown)
-      el.removeEventListener('pointerup', endLook)
-      el.removeEventListener('pointercancel', endLook)
-      el.removeEventListener('pointermove', onPointerMove)
-      el.removeEventListener('contextmenu', onContextMenu)
-      el.removeEventListener('wheel', onWheel)
-      document.removeEventListener('pointerlockchange', onLockChange)
-      if (document.pointerLockElement === el) document.exitPointerLock()
-    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, gl])
 
-  useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05)
-    const k = keys.current
-    const cam = camera
-    cam.up.copy(WORLD_UP)
-    const f = forward.current
-    const r = right.current
-
-    cam.getWorldDirection(f)
-    const lookDir = f.clone()
-
-    if (!fly.current) {
-      f.y = 0
-      if (f.lengthSq() < 1e-8) {
-        f.set(0, 0, -1).applyQuaternion(cam.quaternion)
-        f.y = 0
-      }
+  // ------------------------------------------------------------ index, bounds, home view
+  useEffect(() => {
+    const ctl = props.ctlRef.current
+    if (!ctl) return
+    ctl.setIndex(built.index)
+    const b = built.index?.bounds ?? (voxels ? voxels.bounds() : cloud ? new THREE.Box3(new THREE.Vector3(...cloud.bbox.min), new THREE.Vector3(...cloud.bbox.max)) : null)
+    if (!b || b.isEmpty()) return
+    ctl.bounds.copy(b)
+    const cam = camera as THREE.PerspectiveCamera
+    const diag = b.getSize(new THREE.Vector3()).length()
+    cam.near = Math.min(0.05, Math.max(0.01, diag / 20000))
+    cam.far = Math.max(diag * 25, 500)
+    cam.updateProjectionMatrix()
+    // a new model: frame it from the south-east, above, and make that Home
+    const key = `${b.min.toArray().map((v) => v.toFixed(1))}|${b.max.toArray().map((v) => v.toFixed(1))}`
+    if (key !== homeKey.current) {
+      homeKey.current = key
+      const ms = ctl.settings.transitionMs
+      ctl.settings.transitionMs = 0
+      ctl.setTool('orbit')
+      ctl.viewFrom(new THREE.Vector3(0.55, 0.62, 1))
+      ctl.settings.transitionMs = ms
+      ctl.setHomeFromCurrent()
+      ctl.setPivot(b.getCenter(new THREE.Vector3()))
     }
-    if (f.lengthSq() < 1e-8) return
-    f.normalize()
-    r.crossVectors(f, WORLD_UP).normalize()
-    if (r.lengthSq() < 1e-8) {
-      r.set(1, 0, 0).applyQuaternion(cam.quaternion)
-      r.y = 0
-      r.normalize()
-    }
+  }, [built, voxels, cloud, camera])
 
-    const boost = k.has('ControlLeft') || k.has('ControlRight') ? 2.5 : 1
-    const step = baseSpeed.current * speedScale.current * boost * dt
+  // ------------------------------------------------------------ section planes
+  const planes = useMemo(() => [new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Plane(new THREE.Vector3(0, -1, 0), 0)], [])
+  useEffect(() => {
+    planes[0].constant = section.on ? -section.min : 1e9
+    planes[1].constant = section.on ? section.max : 1e9
+    if (built.index) built.index.clipY = section.on ? [section.min, section.max] : null
+  }, [section.on, section.min, section.max, planes, built])
 
-    if (fly.current) {
-      if (k.has('KeyW')) cam.position.addScaledVector(lookDir, step)
-      if (k.has('KeyS')) cam.position.addScaledVector(lookDir, -step)
-      if (k.has('KeyA')) cam.position.addScaledVector(r, -step)
-      if (k.has('KeyD')) cam.position.addScaledVector(r, step)
-    } else {
-      if (k.has('KeyW')) cam.position.addScaledVector(f, step)
-      if (k.has('KeyS')) cam.position.addScaledVector(f, -step)
-      if (k.has('KeyA')) cam.position.addScaledVector(r, -step)
-      if (k.has('KeyD')) cam.position.addScaledVector(r, step)
+  // ------------------------------------------------------------ point layer
+  const layer = useMemo(() => {
+    if (!cloud) return null
+    const b = new THREE.Box3(new THREE.Vector3(...cloud.bbox.min), new THREE.Vector3(...cloud.bbox.max))
+    const size = Math.min(Math.max(SpatialIndex.autoCell(b, cloud.count, 0.004, 0.2) * 0.75, 0.008), 0.12)
+    return new PointLayer(cloud, size)
+  }, [cloud])
+  useEffect(() => {
+    if (!layer) return
+    layer.material.clippingPlanes = planes
+    scene.add(layer.points)
+    return () => {
+      scene.remove(layer.points)
+      layer.dispose()
     }
-    if (k.has('Space') || k.has('KeyE')) cam.position.y += step
-    if (k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyQ')) cam.position.y -= step
+  }, [layer, scene, planes])
+  useEffect(() => { if (layer) layer.points.visible = props.showPoints }, [layer, props.showPoints])
+  useEffect(() => {
+    if (!layer) return
+    const sel = props.selectedSeg
+    const poi = props.pointObjectIndex
+    const hb = props.highlightBoxes
+    if (hb.length) {
+      const v = new THREE.Vector3()
+      const pos = cloud!.positions
+      layer.paint((i) => { v.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]); return hb.some((b) => b.containsPoint(v)) }, [242, 173, 76])
+    } else if (sel !== null && poi) layer.paint((i) => poi[i] === sel, [90, 215, 255])
+    else layer.paint(null)
+  }, [layer, cloud, props.selectedSeg, props.pointObjectIndex, props.highlightBoxes])
+
+  // ------------------------------------------------------------ voxel model
+  useEffect(() => {
+    if (!voxels) return
+    voxels.material.clippingPlanes = planes
+    voxels.material.clipShadows = true
+    scene.add(voxels.mesh)
+    return () => { scene.remove(voxels.mesh) }
+  }, [voxels, scene, planes])
+  useEffect(() => { if (voxels) voxels.mesh.visible = props.showModel }, [voxels, props.showModel])
+  useEffect(() => { if (voxels) voxels.edges = props.edges }, [voxels, props.edges])
+  useEffect(() => {
+    if (!voxels) return
+    const hb = props.highlightBoxes
+    let hl: ((v: number) => boolean) | null = null
+    if (hb.length) {
+      const c = voxels.centres()
+      const p = new THREE.Vector3()
+      hl = (v) => { p.set(c[3 * v], c[3 * v + 1], c[3 * v + 2]); return hb.some((b) => b.containsPoint(p)) }
+    }
+    voxels.paint(props.colourMode, props.systemColour, new Set(props.selectedScene), hl)
+  }, [voxels, props.colourMode, props.systemColour, props.selectedScene, props.highlightBoxes])
+
+  // ------------------------------------------------------------ environment: sky, sun, ground
+  const bounds = built.index?.bounds ?? null
+  useEffect(() => {
+    const b = bounds && !bounds.isEmpty() ? bounds : new THREE.Box3(new THREE.Vector3(-10, 0, -10), new THREE.Vector3(10, 4, 10))
+    const c = b.getCenter(new THREE.Vector3())
+    const R = Math.max(b.getSize(new THREE.Vector3()).length() / 2, 6)
+    const group = new THREE.Group()
+    group.name = 'environment'
+    const tex = sky ? skyTexture() : null
+    scene.background = tex ?? new THREE.Color('#0b1118')
+    scene.fog = sky ? new THREE.Fog(0xd5dee7, R * 3, R * 10) : new THREE.Fog(0x0b1118, R * 3, R * 10)
+    group.add(new THREE.HemisphereLight(sky ? 0xe3edf7 : 0xb8c8da, sky ? 0x8c8273 : 0x2a2f36, sky ? 0.95 : 0.8))
+    const sun = new THREE.DirectionalLight(0xfff0d8, sky ? 2.2 : 1.6)
+    sun.position.copy(c).add(new THREE.Vector3(0.42, 1, 0.55).normalize().multiplyScalar(R * 2.2))
+    sun.target.position.copy(c)
+    sun.castShadow = props.shadows
+    gl.shadowMap.enabled = props.shadows
+    sun.shadow.mapSize.set(4096, 4096)
+    const sc = sun.shadow.camera
+    sc.left = -R; sc.right = R; sc.top = R; sc.bottom = -R
+    sc.near = R * 0.2; sc.far = R * 5
+    sun.shadow.bias = -0.0004
+    sun.shadow.normalBias = Math.max(0.02, (voxels?.voxelSize ?? 0.05) * 0.6)
+    sun.shadow.radius = 3
+    group.add(sun, sun.target)
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(R * 12, 64),
+      new THREE.MeshStandardMaterial({ color: sky ? 0x8f8b80 : 0x1a2129, roughness: 0.96 }),
+    )
+    ground.rotation.x = -Math.PI / 2
+    ground.position.set(c.x, b.min.y - 0.02, c.z)
+    ground.receiveShadow = true
+    ground.name = 'ground'
+    group.add(ground)
+    scene.add(group)
+    return () => {
+      scene.remove(group)
+      tex?.dispose()
+      ground.geometry.dispose()
+      ;(ground.material as THREE.Material).dispose()
+      sun.shadow.map?.dispose()
+    }
+  }, [bounds, sky, scene, voxels, props.shadows, gl])
+  useEffect(() => {
+    // shadow receivers compile differently with shadows on / off
+    if (voxels) voxels.material.needsUpdate = true
+    scene.traverse((o) => { const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m && 'needsUpdate' in m) m.needsUpdate = true })
+  }, [props.shadows, voxels, scene])
+
+  // ------------------------------------------------------------ per frame
+  const tmp = useMemo(() => new THREE.Vector3(), [])
+  const acc = useRef(0)
+  useFrame((_, dt) => {
+    const ctl = props.ctlRef.current
+    if (!ctl) return
+    ctl.update(dt)
+    const moving = performance.now() - lastMove.current < 250
+    layer?.setLod(moving)
+    acc.current += dt
+    const el = props.readout.current
+    if (el && acc.current > 0.15) {
+      acc.current = 0
+      const p = camera.position
+      const floor = ctl.index?.floorBelow(p.x, p.y, p.z, 300, 0) ?? null
+      tmp.set(0, 0, -1).applyQuaternion(camera.quaternion)
+      const heading = (Math.round((Math.atan2(tmp.x, -tmp.z) * 180) / Math.PI) + 360) % 360
+      el.textContent = `${floor !== null ? `${ftIn(p.y - floor)} above floor · ` : ''}heading ${heading}°${layer && moving && layer.count > layer.points.geometry.drawRange.count ? ' · LOD' : ''}`
+    }
   })
-
   return null
 }
 
-function PointCloud({
-  cloud,
-  objects,
-  selected,
-  pointObjectIndex,
-  heightMin,
-  heightMax,
-  heightFilterOn,
-  navMode,
-  onSelectObject,
-  highlightBoxes,
-}: Props & { cloud: PlyCloud }) {
-  const pointer = useRef<{ x: number; y: number; button: number; alt: boolean } | null>(null)
-  const indexMap = useRef<Int32Array | null>(null)
-
-  const geom = useMemo(() => {
-    const g = new THREE.BufferGeometry()
-    const n = cloud.count
-    const pos = new Float32Array(n * 3)
-    const col = new Float32Array(n * 3)
-    const srcIndex = new Int32Array(n)
-    let write = 0
-    const selId = selected?.id ?? null
-    const useIndex = Boolean(selId && pointObjectIndex && pointObjectIndex.length === n)
-    const hb = highlightBoxes ?? []
-
-    for (let i = 0; i < n; i++) {
-      const x = cloud.positions[i * 3]
-      const y = cloud.positions[i * 3 + 1]
-      const z = cloud.positions[i * 3 + 2]
-      if (heightFilterOn && (y < heightMin || y > heightMax)) continue
-
-      pos[write * 3] = x
-      pos[write * 3 + 1] = y
-      pos[write * 3 + 2] = z
-      srcIndex[write] = i
-
-      let r = cloud.colors[i * 3]
-      let gch = cloud.colors[i * 3 + 1]
-      let b = cloud.colors[i * 3 + 2]
-
-      if (hb.length) {
-        let hit = false
-        for (const bx of hb) {
-          if (x >= bx.min[0] && x <= bx.max[0] && y >= bx.min[1] && y <= bx.max[1] && z >= bx.min[2] && z <= bx.max[2]) {
-            hit = true
-            break
-          }
-        }
-        if (hit) {
-          r = 0.95
-          gch = 0.68
-          b = 0.3
-        } else {
-          r *= 0.3
-          gch *= 0.3
-          b *= 0.3
-        }
-      } else if (useIndex && pointObjectIndex) {
-        const oi = pointObjectIndex[i]
-        const obj = oi >= 0 ? objects[oi] : null
-        if (obj?.id === selId) {
-          r = 0.35
-          gch = 0.85
-          b = 1.0
-        } else {
-          r *= 0.35
-          gch *= 0.35
-          b *= 0.35
-        }
-      } else if (selected?.aabb) {
-        const { min, max } = selected.aabb
-        const inside =
-          x >= min[0] &&
-          x <= max[0] &&
-          y >= min[1] &&
-          y <= max[1] &&
-          z >= min[2] &&
-          z <= max[2]
-        if (inside) {
-          r = 0.35
-          gch = 0.85
-          b = 1.0
-        } else {
-          r *= 0.35
-          gch *= 0.35
-          b *= 0.35
-        }
-      }
-
-      col[write * 3] = r
-      col[write * 3 + 1] = gch
-      col[write * 3 + 2] = b
-      write++
+function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; highlight: THREE.Box3[]; markers: THREE.Vector3[] }) {
+  const { scene } = useThree()
+  useEffect(() => {
+    const g = new THREE.Group()
+    g.name = 'overlays'
+    for (const b of boxes) g.add(new THREE.Box3Helper(b, 0x5fd3ff))
+    for (const b of highlight) g.add(new THREE.Box3Helper(b, 0xf2ad4c))
+    for (const m of markers) {
+      const s = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 8), new THREE.MeshBasicMaterial({ color: 0xf2ad4c }))
+      s.position.copy(m)
+      g.add(s)
     }
-
-    indexMap.current = srcIndex.subarray(0, write)
-    g.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0, write * 3), 3))
-    g.setAttribute('color', new THREE.BufferAttribute(col.subarray(0, write * 3), 3))
-    g.computeBoundingSphere()
-    return g
-  }, [cloud, objects, selected, pointObjectIndex, heightMin, heightMax, heightFilterOn, highlightBoxes])
-
-  const onPointerDown = (e: ThreeEvent<PointerEvent>) => {
-    if (e.button !== 0) return
-    if (document.pointerLockElement) return
-    pointer.current = {
-      x: e.clientX,
-      y: e.clientY,
-      button: e.button,
-      alt: e.altKey,
+    g.traverse((o) => { o.renderOrder = 5; const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m) { m.depthTest = false; m.transparent = true } })
+    scene.add(g)
+    return () => {
+      scene.remove(g)
+      g.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
     }
-  }
-
-  const onPointerUp = (e: ThreeEvent<PointerEvent>) => {
-    const start = pointer.current
-    pointer.current = null
-    if (!start || start.button !== 0) return
-    if (e.button !== 0) return
-    if (document.pointerLockElement) return
-    const dx = e.clientX - start.x
-    const dy = e.clientY - start.y
-    const moved = dx * dx + dy * dy > CLICK_PX * CLICK_PX
-    const alt = start.alt || e.altKey
-    // LMB pan/look must not steal selects: click-without-drag or Alt+click only.
-    if (moved && !alt) return
-    void navMode
-    if (!objects.length) return
-
-    e.stopPropagation()
-    const idx = e.index
-    if (idx == null || idx < 0) return
-    const map = indexMap.current
-    const src = map ? map[idx] : idx
-    const obj = objectAtPoint(cloud, objects, src, pointObjectIndex)
-    onSelectObject(obj)
-  }
-
-  return (
-    <points geometry={geom} onPointerDown={onPointerDown} onPointerUp={onPointerUp}>
-      <pointsMaterial vertexColors size={0.035} sizeAttenuation depthWrite={false} />
-    </points>
-  )
+  }, [boxes, highlight, markers, scene])
+  return null
 }
 
-function SelectionBox({ selected }: { selected: SegObject | null }) {
-  if (!selected?.aabb) return null
-  const { min, max } = selected.aabb
-  const center = [
-    (min[0] + max[0]) / 2,
-    (min[1] + max[1]) / 2,
-    (min[2] + max[2]) / 2,
-  ] as [number, number, number]
-  const size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]] as [
-    number,
-    number,
-    number,
-  ]
-  return (
-    <mesh position={center} raycast={() => null}>
-      <boxGeometry args={size} />
-      <meshBasicMaterial color="#7eb8c9" wireframe transparent opacity={0.85} />
-    </mesh>
-  )
-}
+export function SceneViewer(props: ViewerProps) {
+  const ctlRef = useRef<NavigationController | null>(null)
+  const readout = useRef<HTMLDivElement>(null)
+  const [ctl, setCtl] = useState<NavigationController | null>(null)
+  const [tool, setTool] = useState<Tool>('orbit')
+  const [settings, setSettings] = useState<NavSettings | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
-function HighlightBoxes({ boxes, markers }: { boxes?: Box[]; markers?: number[][] }) {
-  if (!boxes?.length && !markers?.length) return null
-  return (
-    <group>
-      {(boxes ?? []).map((bx, k) => (
-        <mesh
-          key={`b${k}`}
-          raycast={() => null}
-          position={[(bx.min[0] + bx.max[0]) / 2, (bx.min[1] + bx.max[1]) / 2, (bx.min[2] + bx.max[2]) / 2]}
-        >
-          <boxGeometry
-            args={[
-              Math.max(bx.max[0] - bx.min[0], 0.02),
-              Math.max(bx.max[1] - bx.min[1], 0.02),
-              Math.max(bx.max[2] - bx.min[2], 0.02),
-            ]}
-          />
-          <meshBasicMaterial color="#f2ad4c" wireframe transparent opacity={0.9} />
-        </mesh>
-      ))}
-      {(markers ?? []).map((m, k) => (
-        <mesh key={`m${k}`} position={[m[0], m[1], m[2]]} raycast={() => null}>
-          <sphereGeometry args={[0.18, 10, 8]} />
-          <meshBasicMaterial color="#f2ad4c" />
-        </mesh>
-      ))}
-    </group>
+  const built = useMemo(
+    () => buildIndex(props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel),
+    [props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel],
   )
-}
 
-export function SceneViewer(props: Props) {
+  const onController = useCallback((c: NavigationController | null) => {
+    setCtl(c)
+    if (!c) return
+    setTool(c.tool)
+    setSettings(c.settings)
+    const prevTool = c.hooks.onToolChange
+    const prevChange = c.hooks.onChange
+    let last = c.settings
+    c.hooks.onToolChange = (t) => { prevTool?.(t); setTool(t) }
+    c.hooks.onChange = () => {
+      prevChange?.()
+      if (c.settings !== last) { last = c.settings; setSettings(c.settings) }
+    }
+  }, [])
+
+  const empty = !props.cloud && !props.voxels
   return (
-    <Canvas
-      camera={{ fov: 60, position: [4, 2, 8], near: 0.01, far: 5000, up: [0, 1, 0] }}
-      dpr={[1, 1.75]}
-      gl={{ antialias: true, alpha: true }}
-      onCreated={({ camera }) => {
-        camera.up.set(0, 1, 0)
-      }}
-    >
-      <color attach="background" args={['#0a1017']} />
-      <ambientLight intensity={0.6} />
-      {props.cloud ? (
+    <div className={`viewer tool-${tool}`}>
+      <Canvas
+        shadows
+        camera={{ fov: 55, position: [12, 9, 14], near: 0.03, far: 5000 }}
+        dpr={LOW ? 1 : [1, 1.75]}
+        gl={{ antialias: true, powerPreference: 'high-performance' }}
+        onCreated={({ gl }) => {
+          gl.localClippingEnabled = true
+          gl.toneMapping = THREE.ACESFilmicToneMapping
+          gl.toneMappingExposure = 1.05
+          gl.shadowMap.type = THREE.PCFShadowMap
+        }}
+      >
+        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} />
+        <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
+      </Canvas>
+      {empty ? null : (
         <>
-          <PickThreshold cloud={props.cloud} />
-          <PointCloud {...props} cloud={props.cloud} />
-          <SelectionBox selected={props.selected} />
-          <HighlightBoxes boxes={props.highlightBoxes} markers={props.highlightMarkers} />
-          <FitCamera cloud={props.cloud} navMode={props.navMode} />
-          {props.navMode === 'examine' ? (
-            <ExamineControls cloud={props.cloud} />
-          ) : (
-            <WalkControls cloud={props.cloud} />
-          )}
+          <ViewCube ctl={ctl} />
+          <NavToolbar ctl={ctl} tool={tool} settingsOpen={settingsOpen} onOpenSettings={() => setSettingsOpen((v) => !v)} />
+          {settingsOpen && settings ? <NavSettingsPanel ctl={ctl} settings={settings} onClose={() => setSettingsOpen(false)} /> : null}
+          {settings ? <NavHud ctl={ctl} tool={tool} settings={settings} /> : null}
+          <div className="viewer-readout" ref={readout} />
         </>
-      ) : null}
-    </Canvas>
+      )}
+    </div>
   )
 }

@@ -1,4 +1,12 @@
-const API_BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8787'
+/**
+ * The API: VITE_API_URL when set; the Vite dev / preview servers talk to a local API on :8787; a build
+ * served by the API itself (one app) uses its own origin.
+ */
+const devPorts = ['5173', '4173']
+const API_BASE: string = import.meta.env.VITE_API_URL ??
+  (typeof window !== 'undefined' && !devPorts.includes(window.location.port) && window.location.protocol.startsWith('http')
+    ? window.location.origin
+    : 'http://127.0.0.1:8787')
 
 export type SegObject = {
   id: string
@@ -128,7 +136,7 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   const res = await fetch(`${API_BASE}/jobs/${jobId}/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, history: history.slice(-8) }),
+    body: JSON.stringify({ question, history: history.slice(-8), units: 'imperial' }),
   })
   if (!res.ok) throw new Error(await res.text())
   return res.json()
@@ -143,7 +151,36 @@ export function objectDownloadUrl(jobId: string, relPath: string): string {
 }
 
 export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean }> {
-  const res = await fetch(`${API_BASE}/health`)
+  const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(5000) })
   if (!res.ok) throw new Error('API unreachable')
   return res.json()
+}
+
+async function json<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+/** Full VoxelMind scene graph (metric, Z-up scene frame) of a segmented job. */
+export async function fetchScene<T>(jobId: string): Promise<T> {
+  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/scene`))
+}
+
+/** Voxel model built with the scene graph. */
+export async function fetchVoxels<T>(jobId: string): Promise<T> {
+  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
+}
+
+/** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */
+export async function importScene(scene: unknown, name: string): Promise<{ job_id: string }> {
+  return json(await fetch(`${API_BASE}/jobs/from-scene`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scene, name }),
+  }))
 }

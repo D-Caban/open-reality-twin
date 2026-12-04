@@ -8,8 +8,11 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 ## Features (MVP)
 
 - Drag-and-drop **PLY** upload (XYZRGB point clouds and Graphdeco-style Gaussian training PLYs)
-- WebGL viewer with **Examine** (pan / orbit / zoom) and **Walk** (Navisworks-style feet) modes; Y-up auto-orient
-- Optional **height (Y) filter**
+- **Navisworks-style navigation** (behaviour, not Autodesk's artwork): a vertical toolbar with Select, Orbit, Free Orbit, Pan, Zoom, Zoom Window, Fit to View, Walk, Fly, Look Around and Look At, each with a tooltip, keyboard shortcut and active state; a ViewCube (6 faces, 12 edges, 8 corners, animated, Home); a walk / fly HUD with **Exit to Orbit**. See [Navigation](#navigation).
+- **Voxel model** (VoxelMind): exposed faces only, per-corner ambient occlusion, thin voxel edges, sun shadows, sky and filmic tone mapping; colour by materials / scan colour, class or **MEP system**; section by height. The point cloud draws as round, shaded points with level of detail while the camera moves.
+- **Sample warehouse** built in (seg3d's synthetic scan: racks, columns, dock doors and 8 MEP systems) — `?sample=warehouse`
+- Imperial units throughout the UI (feet and inches); answers from the API are converted too
+- Optional **section by height**
 - Local **FastAPI** job that runs `seg3d selectables` (plane RANSAC + residual graph/DBSCAN → object PLYs + manifest)
 - Object list → click to highlight AABB / tint → **download object PLY**
 - **Viewport picking:** click a point belonging to a segmented object to select it (syncs Objects panel)
@@ -36,6 +39,15 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 
 ## Quick start
 
+### One app (API + viewer on one port)
+
+```bash
+./run.sh            # builds web/ if needed, starts the API on http://127.0.0.1:8787 and serves the viewer there
+```
+
+The API serves `web/dist` at `/` (or `ORT_WEB_DIST`), so upload, segmentation (seg3d / Open3D), the scene graph, the
+voxel model, Q&A and the 3-D viewer run as one app. The two steps below run them separately for development.
+
 ### 1. Segmentation API
 
 ```bash
@@ -46,8 +58,8 @@ cd api
 python3.11 -m venv .venv   # 3.10–3.12 recommended (Open3D wheels)
 source .venv/bin/activate
 pip install -r requirements.txt
-pip install -e ../../Segmentation_Multi-Order-RANSAC-DBSCAN   # seg3d >= 0.3
-# or: pip install "seg3d @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git"
+pip install -e "../../Segmentation_Multi-Order-RANSAC-DBSCAN[all]"   # seg3d + Open3D, OpenUSD, NetworkX, laspy, pye57 ...
+# or: pip install "seg3d[all] @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git@mep-segmentation"
 export ANTHROPIC_API_KEY=...   # optional: Claude answers questions (else offline rules)
 
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8787
@@ -57,11 +69,13 @@ Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentatio
 
 - **Deliverables:** floor plan as SVG or DXF (layered, for CAD) and an HTML audit report, one click from the Ask panel (`GET /jobs/{id}/deliverables/floorplan.svg | floorplan.dxf | report.html`).
 
-API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene` and `POST /jobs/{id}/ask {"question": "..."}`.
+API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.json` (voxel model) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
+`POST /jobs/from-scene {"scene": {...}}` starts a job from an existing metric scene graph (the sample warehouse uses it, so Q&A and deliverables work without uploading a scan).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `ORT_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | CORS origins (comma-separated) |
+| `ORT_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` (+ `:4173`) | CORS origins (comma-separated) |
+| `ORT_WEB_DIST` | `web/dist` | Built viewer served at `/` |
 | `ORT_MAX_UPLOAD_MB` | `2048` | Upload size cap |
 | `ORT_JOB_TTL_HOURS` | `72` | Delete jobs older than this (0 = keep) |
 | `ORT_MAX_RUNNING` | `1` | Concurrent segmentation jobs |
@@ -76,12 +90,51 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 — drop a PLY, or load the sample room. With the API up, click **Segment objects**.
+Open http://localhost:5173 — drop a scan, or open the sample warehouse. With the API up, click **Segment objects**.
 
-Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787`.
+Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787` (a build served by the API uses its own origin).
+
+## Navigation
+
+| Tool | Key | Mouse |
+|---|---|---|
+| Select | `1` | click selects (Shift adds), double-click zooms to the object |
+| Orbit | `2` | drag orbits the pivot: horizontal turns about the vertical axis, vertical tilts; the horizon stays level and the view stops short of the poles. Click a point (any tool: Ctrl+click) to set the pivot; *Orbit around selection* in settings |
+| Free Orbit | `3` | trackball rotation about the pivot, roll allowed; leaving it levels the horizon |
+| Pan | `4` | the grabbed point stays under the cursor, so speed follows its distance; orientation never changes |
+| Zoom | `5` | drag up / down toward the grabbed point |
+| Zoom Window | `6` | drag a rectangle: the view frames the geometry inside it |
+| Fit to View | `F` | the selection, else the whole model |
+| Walk | `7` | eye height 5′ 7″ (settings), WASD / arrows, drag to look (`L` locks the pointer), Shift runs, wheel sets speed. Gravity keeps the feet on the floor and climbs steps up to 1′ 6″; collision stops you at walls, columns and racks and slides along them. *Free movement* (no gravity): Space up, C down |
+| Fly | `8` | WASD / arrows, Q / E down / up, drag to look, Shift boost; no collision unless turned on |
+| Look Around | `9` | turn in place; Backspace returns to the starting view |
+| Look At | `0` | click a point: the camera turns to face it and it becomes the pivot |
+
+Everywhere: the wheel zooms toward the cursor and stops before it enters geometry; right-drag orbits, middle-drag pans;
+`Esc` cancels a drag (the camera goes back) or leaves Walk / Fly / Look Around for Orbit; Home / the ViewCube's house returns
+to the home view (right-click it to set the current view as Home). Switching tools never moves the camera, except that Walk
+stands you on the floor (below you, or where the view centre lands when you enter from outside). Settings (gear) hold the
+sensitivities, speeds, eye and step height, gravity, collision and transition time.
+
+Picking, zoom-to-cursor, zoom window and walk collision query a sparse voxel index of the scene (`web/src/nav/SpatialIndex.ts`:
+3-D DDA ray marching with empty-block skipping), not a per-point raycast, so they stay fast on multi-million-point scans and
+federated models (point cloud + voxel model in one index). The controller (`web/src/nav/NavigationController.ts`) is
+framework-free; three.js' OrbitControls / PointerLockControls were reviewed but not used, because neither has a pivot set by
+picking, zoom toward the cursor with a geometry stop, or walk collision.
+
+Acceptance tests (headless Chromium, every tool driven with the mouse and keyboard):
+
+```bash
+cd web && npm run build && npx vite preview --port 4173 &
+python tests/navigation_acceptance.py
+```
+
+Not supported yet: 360° imagery; meshes are sampled to points by the API rather than drawn as meshes.
 
 ## Demo data
 
+- Sample warehouse: `web/public/samples/warehouse/` (scene graph, voxel model, 600k-point scan); rebuild with
+  `python scripts/make_warehouse_sample.py` (needs seg3d)
 - Built-in sample: `web/public/samples/demo-room.ply`
 - Larger Gaussian smoke: Faber House Graphdeco PLY (local), e.g.  
   `Faber_House_8M/Train_Splat/point_cloud_2.ply` (~2M Gaussians — expect longer segment times / more RAM)
@@ -90,7 +143,7 @@ Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787`.
 
 | In MVP | Later |
 |---|---|
-| Orbit viewer, PLY upload, height clip | Fly navigation, photospheres |
+| Navisworks-style navigation, walk / fly, ViewCube, section | Photospheres (360° imagery) |
 | Classical selectables seg (planes + graph) | Browser neural “Magic Wand” AI |
 | Object list + AABB highlight + PLY export | Multi-box refine UX, rich metadata forms |
 | Local API on one machine | Container deploy / WASM-in-browser seg |

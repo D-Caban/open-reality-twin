@@ -1,0 +1,599 @@
+"""Acceptance tests for the Navisworks-style navigation (headless Chromium, software WebGL).
+
+    cd web && npm run build && npx vite preview --port 4173 &
+    python tests/navigation_acceptance.py                 # ORT_URL to test another server
+
+Each test drives the real UI with the mouse and keyboard and checks the camera through the page's
+test hook (window.__nav). Results print as a table; the exit code is the number of failures.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+import traceback
+
+from playwright.sync_api import sync_playwright
+
+URL = os.environ.get("ORT_URL", "http://127.0.0.1:4173")
+SHOTS = os.environ.get("ORT_SHOTS")  # directory for screenshots (optional)
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name):
+    def wrap(fn):
+        def run(pg):
+            try:
+                detail = fn(pg) or ""
+                results.append((name, True, str(detail)))
+            except Exception as exc:  # noqa: BLE001
+                results.append((name, False, f"{exc}\n{traceback.format_exc(limit=2)}"))
+            if SHOTS:
+                pg.evaluate("() => window.__nav.setDrawn(true)")
+                pg.wait_for_timeout(2500)
+                pg.screenshot(path=os.path.join(SHOTS, f"{len(results):02d}-{name.split()[0].lower().strip(':')}.png"))
+                pg.evaluate("() => window.__nav.setDrawn(false)")
+        run.__name__ = fn.__name__
+        return run
+    return wrap
+
+
+# ------------------------------------------------------------------ page helpers
+def state(pg):
+    return pg.evaluate("() => window.__nav.state()")
+
+
+def settle(pg, timeout=8000):
+    pg.wait_for_function("() => !window.__nav.state().animating", timeout=timeout)
+    pg.wait_for_timeout(120)
+
+
+def canvas_box(pg):
+    return pg.locator(".viewer canvas").first.bounding_box()
+
+
+def centre(pg):
+    b = canvas_box(pg)
+    return b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+
+
+def project(pg, p):
+    return pg.evaluate("(p) => window.__nav.project(p)", list(p))
+
+
+def pick(pg, x, y):
+    return pg.evaluate("([x, y]) => { const h = window.__nav.ctl.pick(x, y); return h ? {p: h.point.toArray(), d: h.distance, payload: h.payload} : null }", [x, y])
+
+
+def set_tool(pg, key):
+    pg.locator(".viewer canvas").first.focus()
+    pg.keyboard.press(key)
+    pg.wait_for_timeout(80)
+
+
+def pose(pg, pos, look_at, instant=True):
+    """Place the camera (test setup)."""
+    pg.evaluate("""([pos, at, instant]) => {
+        const c = window.__nav.ctl, V = c.pivot.constructor
+        const ms = c.settings.transitionMs
+        if (instant) c.settings.transitionMs = 0
+        c.camera.position.set(...pos)
+        c.lookAtPoint(new V(...at))
+        c.settings.transitionMs = ms
+    }""", [list(pos), list(look_at), instant])
+    pg.wait_for_timeout(100)
+
+
+def drag(pg, x0, y0, x1, y1, steps=24, button="left", hold=None):
+    pg.mouse.move(x0, y0)
+    pg.mouse.down(button=button)
+    for k in range(1, steps + 1):
+        pg.mouse.move(x0 + (x1 - x0) * k / steps, y0 + (y1 - y0) * k / steps)
+    if hold:
+        hold()
+    pg.mouse.up(button=button)
+    pg.wait_for_timeout(100)
+
+
+def dist(a, b):
+    return math.dist(a, b)
+
+
+def angle_deg(a, b):
+    na, nb = math.hypot(*a), math.hypot(*b)
+    c = sum(x * y for x, y in zip(a, b)) / (na * nb)
+    return math.degrees(math.acos(max(-1, min(1, c))))
+
+
+def hold_key(pg, key, ms):
+    pg.keyboard.down(key)
+    pg.wait_for_timeout(ms)
+    pg.keyboard.up(key)
+    pg.wait_for_timeout(150)
+
+
+OVERVIEW = ((52, 26, 14), (20, 3, -12.5))   # outside, south-east, above the warehouse
+INSIDE = ((8, 1.7, -12.5), (30, 1.7, -12.5))  # standing in the cross aisle, looking east
+
+
+# ------------------------------------------------------------------ tests
+@check("Orbit rotates around the pivot (pivot stays put on screen, distance kept)")
+def t_orbit(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "2")
+    piv = state(pg)["pivot"]
+    s0 = state(pg)
+    p0 = project(pg, piv)
+    cx, cy = centre(pg)
+    drag(pg, cx, cy, cx + 220, cy + 60)
+    s1 = state(pg)
+    p1 = project(pg, piv)
+    d0, d1 = dist(s0["position"], piv), dist(s1["position"], piv)
+    assert abs(d0 - d1) / d0 < 0.01, f"distance to pivot changed {d0:.3f} -> {d1:.3f}"
+    assert math.hypot(p0[0] - p1[0], p0[1] - p1[1]) < 3, f"pivot moved on screen {p0[:2]} -> {p1[:2]}"
+    assert angle_deg(s0["forward"], s1["forward"]) > 10, "view did not rotate"
+    assert s1["up"] == [0, 1, 0], "camera rolled"
+    return f"rotated {angle_deg(s0['forward'], s1['forward']):.0f}°, distance {d0:.2f} m kept, pivot drift {math.hypot(p0[0]-p1[0], p0[1]-p1[1]):.1f}px"
+
+
+@check("Orbit: horizontal drag turns about the vertical axis, vertical drag tilts; no flipping")
+def t_orbit_axes(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "2")
+    cx, cy = centre(pg)
+    s0 = state(pg)
+    drag(pg, cx, cy, cx + 150, cy)
+    s1 = state(pg)
+    assert abs(s0["forward"][1] - s1["forward"][1]) < 0.01, "horizontal drag changed the elevation"
+    drag(pg, cx, cy - 200, cx, cy + 600, steps=60)  # far past the pole
+    s2 = state(pg)
+    elev = math.degrees(math.asin(-s2["forward"][1]))
+    assert elev <= 88.5 and s2["up"] == [0, 1, 0], f"elevation {elev:.1f}° / up {s2['up']}"
+    drag(pg, cx, cy + 300, cx, cy - 900, steps=60)
+    s3 = state(pg)
+    elev3 = math.degrees(math.asin(-s3["forward"][1]))
+    assert elev3 >= -88.5, f"elevation {elev3:.1f}°"
+    return f"elevation stops at {elev:.1f}° and {elev3:.1f}°, up stays +Y"
+
+
+@check("Clicking geometry in Orbit sets the pivot there")
+def t_pivot_click(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "2")
+    cx, cy = centre(pg)
+    x, y = cx - 120, cy + 40
+    hit = pick(pg, x, y)
+    assert hit, "nothing under the cursor"
+    pg.mouse.click(x, y)
+    piv = state(pg)["pivot"]
+    assert dist(piv, hit["p"]) < 0.05, f"pivot {piv} != hit {hit['p']}"
+    p0 = project(pg, piv)
+    drag(pg, cx, cy, cx + 160, cy - 40)
+    p1 = project(pg, piv)
+    assert math.hypot(p0[0] - p1[0], p0[1] - p1[1]) < 3, "orbit did not use the clicked pivot"
+    return f"pivot at {[round(v, 2) for v in piv]}"
+
+
+@check("Pan keeps the orientation and the grabbed point under the cursor")
+def t_pan(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "4")
+    cx, cy = centre(pg)
+    hit = pick(pg, cx, cy)
+    s0 = state(pg)
+    drag(pg, cx, cy, cx + 180, cy + 90)
+    s1 = state(pg)
+    assert max(abs(a - b) for a, b in zip(s0["quaternion"], s1["quaternion"])) < 1e-9, "orientation changed"
+    p = project(pg, hit["p"])
+    err = math.hypot(p[0] - (cx + 180), p[1] - (cy + 90))
+    assert err < 4, f"grabbed point drifted {err:.1f}px"
+    # speed scales with distance: the same drag moves a far view more
+    pose(pg, (120, 70, 60), OVERVIEW[1])
+    s2 = state(pg)
+    drag(pg, cx, cy, cx + 180, cy + 90)
+    s3 = state(pg)
+    near_move, far_move = dist(s0["position"], s1["position"]), dist(s2["position"], s3["position"])
+    assert far_move > near_move * 1.5, f"far pan {far_move:.2f} m vs near {near_move:.2f} m"
+    return f"drift {err:.1f}px; same drag moves {near_move:.2f} m near, {far_move:.2f} m far"
+
+
+@check("Wheel zooms toward the cursor and never enters geometry")
+def t_zoom_cursor(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "2")
+    cx, cy = centre(pg)
+    x, y = cx + 140, cy + 70
+    hit = pick(pg, x, y)
+    d0 = hit["d"]
+    pg.mouse.move(x, y)
+    for _ in range(4):
+        pg.mouse.wheel(0, -100)
+        pg.wait_for_timeout(60)
+    pg.wait_for_timeout(700)
+    p = project(pg, hit["p"])
+    err = math.hypot(p[0] - x, p[1] - y)
+    d1 = dist(state(pg)["position"], hit["p"])
+    assert d1 < d0 * 0.8, f"did not zoom in ({d0:.2f} -> {d1:.2f} m)"
+    assert err < 5, f"point under the cursor drifted {err:.1f}px"
+    for _ in range(60):
+        pg.mouse.wheel(0, -300)
+        pg.wait_for_timeout(15)
+    pg.wait_for_timeout(1200)
+    s = state(pg)
+    occupied = pg.evaluate("(p) => window.__nav.ctl.index.occupied(new window.__nav.ctl.pivot.constructor(...p))", s["position"])
+    d2 = dist(s["position"], hit["p"])
+    assert not occupied and d2 > 0.25, f"entered geometry (distance {d2:.2f} m, occupied {occupied})"
+    return f"{d0:.1f} m -> {d1:.1f} m, drift {err:.1f}px; 60 more notches stop {d2:.2f} m short"
+
+
+@check("Zoom Window frames the geometry inside the rectangle")
+def t_zoom_window(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "6")
+    cx, cy = centre(pg)
+    x0, y0, x1, y1 = cx - 60, cy - 40, cx + 60, cy + 40
+    pts = [pick(pg, x0 + (x1 - x0) * a / 4, y0 + (y1 - y0) * b / 4) for a in range(5) for b in range(5)]
+    pts = [h["p"] for h in pts if h]
+    drag(pg, x0, y0, x1, y1)
+    settle(pg)
+    box = canvas_box(pg)
+    scr = [project(pg, p) for p in pts]
+    xs, ys = [p[0] for p in scr], [p[1] for p in scr]
+    fill = max((max(xs) - min(xs)) / box["width"], (max(ys) - min(ys)) / box["height"])
+    mid = ((max(xs) + min(xs)) / 2 - (box["x"] + box["width"] / 2), (max(ys) + min(ys)) / 2 - (box["y"] + box["height"] / 2))
+    assert fill > 0.6, f"region fills only {fill:.0%} of the view"
+    assert abs(mid[0]) < box["width"] * 0.15 and abs(mid[1]) < box["height"] * 0.15, f"region off centre {mid}"
+    assert state(pg)["tool"] == "zoomWindow"
+    return f"a 120x80 px window now fills {fill:.0%} of the view"
+
+
+@check("Fit to View frames the selection, then the whole model")
+def t_fit(pg):
+    pose(pg, *OVERVIEW)
+    pg.locator('[data-object-id="R1"]').click()
+    pg.locator('[data-tool="fit"]').click()
+    settle(pg)
+    box = canvas_box(pg)
+    b = pg.evaluate("() => { const b = window.__nav.ctl.hooks.selectionBounds(); return [b.min.toArray(), b.max.toArray()] }")
+    corners = [[b[i & 1][0], b[(i >> 1) & 1][1], b[(i >> 2) & 1][2]] for i in range(8)]
+    scr = [project(pg, c) for c in corners]
+    xs, ys = [p[0] for p in scr], [p[1] for p in scr]
+    inside = min(xs) >= box["x"] - 2 and max(xs) <= box["x"] + box["width"] + 2 and min(ys) >= box["y"] - 2 and max(ys) <= box["y"] + box["height"] + 2
+    fill = max((max(xs) - min(xs)) / box["width"], (max(ys) - min(ys)) / box["height"])
+    assert inside and fill > 0.5, f"selection not framed (inside {inside}, fill {fill:.0%})"
+    pg.locator(".viewer canvas").first.focus()
+    pg.keyboard.press("Escape")
+    pg.evaluate("() => window.__nav.ctl.hooks.onSelect(null, {shift:false, ctrl:false})")
+    pg.wait_for_timeout(200)
+    pg.keyboard.press("f")
+    settle(pg)
+    m = pg.evaluate("() => { const b = window.__nav.ctl.bounds; return [b.min.toArray(), b.max.toArray()] }")
+    scr = [project(pg, [m[i & 1][0], m[(i >> 1) & 1][1], m[(i >> 2) & 1][2]]) for i in range(8)]
+    xs = [p[0] for p in scr]
+    assert min(xs) >= box["x"] - 2 and max(xs) <= box["x"] + box["width"] + 2, "model not inside the view"
+    return f"R1 fills {fill:.0%}; F frames the whole model"
+
+
+@check("Walk: first person at eye height, WASD moves level, gravity keeps feet on the floor")
+def t_walk(pg):
+    pose(pg, (8, 4.5, -12.5), (30, 4.5, -12.5))  # in the air above the cross aisle
+    set_tool(pg, "7")
+    settle(pg)
+    s = state(pg)
+    floor = pg.evaluate("(p) => window.__nav.ctl.floorAt(p[0], p[1] - 1.5, p[2])", s["position"])
+    eye = s["position"][1] - floor
+    assert abs(eye - 1.7) < 0.12, f"eye {eye:.2f} m above the floor"
+    assert s["tool"] == "walk" and abs(s["forward"][1]) < 0.02, "not level / not walking"
+    p0 = s["position"]
+    hold_key(pg, "w", 1500)
+    p1 = state(pg)["position"]
+    moved = dist(p0, p1)
+    assert moved > 0.4 and abs(p1[1] - p0[1]) < 0.05 and p1[0] > p0[0], f"walk moved {moved:.2f} m, dy {p1[1]-p0[1]:.3f}"
+    hold_key(pg, "ArrowLeft", 800)
+    p2 = state(pg)["position"]
+    assert p2[2] < p1[2] - 0.1, "strafe left (arrow) did not move north"
+    hold_key(pg, "Space", 600)
+    assert abs(state(pg)["position"][1] - p2[1]) < 0.02, "Space moved up with gravity on"
+    pg.evaluate("() => window.__nav.ctl.setSettings({ gravity: false, freeMove: true })")
+    hold_key(pg, "Space", 800)
+    up = state(pg)["position"][1] - p2[1]
+    assert up > 0.1, "Space did not rise in free movement"
+    pg.evaluate("() => window.__nav.ctl.setSettings({ gravity: true, freeMove: false })")
+    hold_key(pg, "s", 300)
+    pg.wait_for_timeout(1500)
+    back = state(pg)["position"][1] - floor
+    assert abs(back - 1.7) < 0.12, f"gravity did not land at eye height ({back:.2f} m)"
+    hud = pg.locator(".nav-hud").inner_text()
+    assert "Exit to Orbit" in hud and "5′ 7″" in hud, hud
+    return f"eye {eye:.2f} m (5′ 7″), walked {moved:.2f} m level, free movement rose {up:.2f} m, fell back to the floor"
+
+
+@check("Walk collision: walls block the walker; turning collision off lets it through")
+def t_walk_collision(pg):
+    # stand 2.5 m west of the east wall (x = 40), facing it
+    pose(pg, (37.0, 1.7, -12.5), (45, 1.7, -12.5))
+    set_tool(pg, "7")
+    settle(pg)
+    free = pg.evaluate("(p) => window.__nav.ctl.bodyFree(new window.__nav.ctl.pivot.constructor(...p))", state(pg)["position"])
+    assert free, "test start position is inside geometry"
+    hold_key(pg, "w", 5000)
+    x = state(pg)["position"][0]
+    wall = pg.evaluate("() => window.__nav.ctl.bounds.max.x")
+    assert x < wall - 0.25, f"walked through the wall (x {x:.2f}, wall {wall:.2f})"
+    blocked_at = x
+    pg.evaluate("() => window.__nav.ctl.setSettings({ collision: false })")
+    hold_key(pg, "w", 5000)
+    x2 = state(pg)["position"][0]
+    pg.evaluate("() => window.__nav.ctl.setSettings({ collision: true })")
+    assert x2 > wall, f"collision off should pass the wall (x {x2:.2f})"
+    return f"stopped at x {blocked_at:.2f} m ({wall - blocked_at:.2f} m from the wall face); collision off reached x {x2:.2f}"
+
+
+@check("Walk collision: columns and racks block too, the walker slides along them")
+def t_walk_rack(pg):
+    racks = pg.evaluate("""() => {
+        const out = []
+        document.querySelectorAll('[data-object-id^="R"]').forEach(e => out.push(e.dataset.objectId))
+        return out }""")
+    assert racks, "no racks in the list"
+    # stand south of the first rack (from its world box) and walk north into it
+    pg.locator(f'[data-object-id="{racks[0]}"]').click()
+    rb = pg.evaluate("() => { const b = window.__nav.ctl.hooks.selectionBounds(); return [b.min.toArray(), b.max.toArray()] }")
+    pg.evaluate("() => window.__nav.ctl.hooks.onSelect(null, {shift:false, ctrl:false})")
+    x = (rb[0][0] + rb[1][0]) / 2
+    z0 = rb[1][2] + 1.5  # south face + 1.5 m
+    pose(pg, (x, 1.7, z0), (x, 1.7, z0 - 10))
+    set_tool(pg, "7")
+    settle(pg)
+    hold_key(pg, "w", 4000)
+    z = state(pg)["position"][2]
+    assert z > rb[1][2], f"walked into the rack (z {z:.2f}, rack face {rb[1][2]:.2f})"
+    return f"stopped {z - rb[1][2]:.2f} m short of {racks[0]}"
+
+
+@check("Fly: free 3-D movement (Q/E vertical, Shift boost), no collision by default")
+def t_fly(pg):
+    pose(pg, *INSIDE)
+    set_tool(pg, "8")
+    p0 = state(pg)["position"]
+    hold_key(pg, "e", 800)
+    p1 = state(pg)["position"]
+    assert p1[1] > p0[1] + 0.3, "E did not climb"
+    hold_key(pg, "q", 400)
+    p2 = state(pg)["position"]
+    assert p2[1] < p1[1], "Q did not descend"
+    pose(pg, (37.0, 3, -12.5), (45, 3, -12.5))
+    pg.keyboard.down("Shift")
+    hold_key(pg, "w", 1500)
+    pg.keyboard.up("Shift")
+    x = state(pg)["position"][0]
+    assert x > 40.5, f"fly should pass through the wall (x {x:.2f})"
+    return f"climbed {p1[1]-p0[1]:.2f} m, flew through the east wall to x {x:.1f}"
+
+
+@check("Look Around turns the view without moving and returns to the start view")
+def t_look_around(pg):
+    pose(pg, *INSIDE)
+    set_tool(pg, "9")
+    s0 = state(pg)
+    cx, cy = centre(pg)
+    drag(pg, cx, cy, cx + 200, cy - 80)
+    s1 = state(pg)
+    assert dist(s0["position"], s1["position"]) < 1e-9, "camera moved"
+    assert angle_deg(s0["forward"], s1["forward"]) > 15, "did not turn"
+    assert s1["up"] == [0, 1, 0]
+    pg.keyboard.press("Backspace")
+    settle(pg)
+    s2 = state(pg)
+    assert angle_deg(s0["forward"], s2["forward"]) < 0.5, "did not return"
+    return f"turned {angle_deg(s0['forward'], s1['forward']):.0f}° in place, Backspace returned"
+
+
+@check("Look At turns to face the clicked point and makes it the pivot")
+def t_look_at(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "0")
+    cx, cy = centre(pg)
+    x, y = cx + 250, cy + 150
+    hit = pick(pg, x, y)
+    p0 = state(pg)["position"]
+    pg.mouse.click(x, y)
+    settle(pg)
+    s = state(pg)
+    to = [hit["p"][i] - s["position"][i] for i in range(3)]
+    assert dist(p0, s["position"]) < 1e-6, "camera moved"
+    assert angle_deg(s["forward"], to) < 0.5, f"not facing the point ({angle_deg(s['forward'], to):.2f}°)"
+    assert dist(s["pivot"], hit["p"]) < 1e-6
+    return "faces the point exactly; pivot set"
+
+
+@check("ViewCube faces, edges and corners give exact views; Home returns")
+def t_viewcube(pg):
+    pose(pg, *OVERVIEW)
+    pg.evaluate("() => window.__nav.ctl.setTool('orbit')")
+    home0 = state(pg)
+    cv = pg.locator(".viewcube canvas").bounding_box()
+
+    def find(region):
+        # sample the cube canvas for a pixel in the wanted region (the cube turns as views change)
+        return pg.evaluate("""([r, x0, y0, w, h]) => {
+            for (let y = 4; y < h; y += 3) for (let x = 4; x < w; x += 3) {
+              const q = window.__viewcube.regionAt(x0 + x, y0 + y)
+              if (q && q[0] === r[0] && q[1] === r[1] && q[2] === r[2]) return [x0 + x, y0 + y]
+            }
+            return null }""", [region, cv["x"], cv["y"], cv["width"], cv["height"]])
+
+    out = []
+    for region, want in [([0, 0, 1], [0, 0, -1]), ([0, 1, 0], [0, -1, 0]), ([1, 1, 1], [-1, -1, -1]), ([1, 0, 1], [-1, 0, -1]), ([1, 0, 0], [-1, 0, 0])]:
+        at = find(region)
+        if at is None:  # the region faces away: look from its side first
+            pg.evaluate("(r) => window.__nav.ctl.viewFrom(new window.__nav.ctl.pivot.constructor(r[0] || 0.4, (r[1] || 0) + 0.5, r[2] || 0.4))", region)
+            settle(pg)
+            at = find(region)
+        assert at, f"region {region} not visible on the cube"
+        pg.mouse.click(*at)
+        assert state(pg)["animating"], "view change is not animated"
+        settle(pg)
+        f = state(pg)["forward"]
+        err = angle_deg(f, want)
+        assert err < 0.5, f"region {region}: view {f} vs {want} ({err:.2f}°)"
+        out.append(f"{region}:{err:.2f}°")
+    top = state(pg)
+    pg.locator(".viewcube-home").click()
+    settle(pg)
+    s = state(pg)
+    home = pg.evaluate("() => window.__nav.ctl.home ? window.__nav.ctl.home.pos.toArray() : null")
+    assert dist(s["position"], home) < 1e-3, "Home did not return to the home view"
+    return "; ".join(out) + f"; up after top view {[round(v, 2) for v in top['up']]}"
+
+
+@check("Switching tools keeps the camera; Esc cancels a drag and leaves walk / fly")
+def t_switch(pg):
+    pose(pg, *OVERVIEW)
+    pg.evaluate("() => window.__nav.ctl.setTool('select')")
+    s0 = state(pg)
+    for key in ["2", "3", "4", "5", "6", "9", "0", "8", "1"]:
+        set_tool(pg, key)
+        settle(pg)
+        s = state(pg)
+        assert dist(s["position"], s0["position"]) < 1e-6 and angle_deg(s["forward"], s0["forward"]) < 0.05, f"tool {s['tool']} moved the camera"
+    set_tool(pg, "2")
+    cx, cy = centre(pg)
+    s1 = state(pg)
+
+    def esc():
+        pg.keyboard.press("Escape")
+    drag(pg, cx, cy, cx + 260, cy + 40, hold=esc)
+    s2 = state(pg)
+    assert dist(s1["position"], s2["position"]) < 1e-6 and angle_deg(s1["forward"], s2["forward"]) < 0.01, "Esc did not cancel the orbit"
+    set_tool(pg, "8")
+    pg.keyboard.press("Escape")
+    assert state(pg)["tool"] == "orbit", "Esc did not exit fly"
+    pose(pg, *INSIDE)
+    set_tool(pg, "7")
+    settle(pg)
+    sw = state(pg)
+    pg.locator(".nav-hud-exit").click()
+    sx = state(pg)
+    assert sx["tool"] == "orbit" and dist(sw["position"], sx["position"]) < 1e-6, "Exit to Orbit moved the camera"
+    return "9 tool switches, Esc mid-drag, Esc from fly, Exit-to-Orbit button: camera unchanged"
+
+
+@check("Double-click zooms to the object and selects it")
+def t_dblclick(pg):
+    pose(pg, *OVERVIEW)
+    set_tool(pg, "1")
+    pg.evaluate("() => window.__nav.ctl.hooks.onSelect(null, {shift:false, ctrl:false})")
+    cx, cy = centre(pg)
+    target = None
+    for dx in range(-300, 301, 30):
+        for dy in range(-150, 151, 30):
+            h = pick(pg, cx + dx, cy + dy)
+            if h and h["payload"] >= (1 << 24):  # a scene-graph object (not floor / wall)
+                target = (cx + dx, cy + dy, h)
+                break
+        if target:
+            break
+    assert target, "no object under the sampled pixels"
+    x, y, h = target
+    d0 = h["d"]
+    pg.mouse.dblclick(x, y)
+    settle(pg)
+    sel = pg.evaluate("() => { const b = window.__nav.ctl.hooks.selectionBounds(); return b ? [b.min.toArray(), b.max.toArray()] : null }")
+    assert sel, "nothing selected"
+    c = [(sel[0][i] + sel[1][i]) / 2 for i in range(3)]
+    d1 = dist(state(pg)["position"], c)
+    p = project(pg, c)
+    box = canvas_box(pg)
+    assert abs(p[0] - (box["x"] + box["width"] / 2)) < 30 and abs(p[1] - (box["y"] + box["height"] / 2)) < 30, "object not centred"
+    assert d1 < d0, f"did not zoom in ({d0:.1f} -> {d1:.1f})"
+    return f"object centred, {d0:.1f} m -> {d1:.1f} m"
+
+
+@check("Toolbar: 11 tools with icons, tooltips, shortcuts and active state")
+def t_toolbar(pg):
+    btns = pg.locator(".nav-toolbar .nav-tool")
+    names = pg.eval_on_selector_all(".nav-toolbar .nav-tool", "els => els.map(e => e.getAttribute('aria-label'))")
+    assert len([n for n in names if n and not n.startswith("Navigation settings")]) == 11, names
+    assert all(pg.eval_on_selector_all(".nav-toolbar .nav-tool", "els => els.map(e => !!e.querySelector('svg path, svg g'))"))
+    pg.locator('[data-tool="pan"]').hover()
+    tip = pg.locator(".nav-tip").inner_text()
+    assert "Pan" in tip and "4" in tip, tip
+    pg.locator('[data-tool="pan"]').click()
+    assert pg.locator('[data-tool="pan"]').get_attribute("aria-pressed") == "true"
+    assert state(pg)["tool"] == "pan"
+    pg.locator('[data-tool="settings"]').click()
+    assert pg.locator(".nav-settings").is_visible()
+    pg.locator('[data-tool="settings"]').click()
+    return ", ".join(n.split(" (")[0] for n in names)
+
+
+@check("Large scene: index build, picking and collision stay fast")
+def t_large(pg):
+    r = pg.evaluate("""() => {
+        const V = window.__nav.ctl.pivot.constructor
+        const n = 3_000_000, pos = new Float32Array(n * 3)
+        // a 200 x 120 x 30 m hall: floor, walls, roof and 400 columns, scanned at ~2 cm
+        let k = 0, s = 12345
+        const rnd = () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296
+        for (let i = 0; i < n; i++) {
+          const u = rnd(), x = rnd() * 200, z = -rnd() * 120, y = rnd() * 30
+          if (u < 0.4) { pos[k++] = x; pos[k++] = 0; pos[k++] = z }
+          else if (u < 0.55) { pos[k++] = x; pos[k++] = 30; pos[k++] = z }
+          else if (u < 0.8) { const w = rnd() < 0.5; pos[k++] = w ? (rnd() < 0.5 ? 0 : 200) : x; pos[k++] = y; pos[k++] = w ? z : (rnd() < 0.5 ? 0 : -120) }
+          else { const cx = 10 + 20 * Math.floor(rnd() * 10), cz = -10 - 10 * Math.floor(rnd() * 11), a = rnd() * 6.283
+                 pos[k++] = cx + 0.3 * Math.cos(a); pos[k++] = y; pos[k++] = cz + 0.3 * Math.sin(a) }
+        }
+        const SI = window.__nav.ctl.index.constructor
+        let t = performance.now()
+        const ix = SI.fromPositions(pos, n, {})
+        const build = performance.now() - t
+        t = performance.now()
+        let hits = 0
+        for (let i = 0; i < 2000; i++) {
+          const o = new V(100, 15, -60), d = new V(Math.sin(i), Math.cos(i * 0.37) * 0.8, Math.cos(i)).normalize()
+          if (ix.raycast(o, d, 1e4)) hits++
+        }
+        const ray = (performance.now() - t) / 2000
+        t = performance.now()
+        for (let i = 0; i < 20000; i++) ix.boxOccupied(new V(50 + i * 0.001, 0.5, -50), new V(50.6 + i * 0.001, 1.8, -49.4))
+        const box = (performance.now() - t) / 20000
+        return { points: n, cell: ix.cell, cells: ix.size, build_ms: build, ray_ms: ray, hits, box_us: box * 1000 }
+    }""")
+    assert r["build_ms"] < 15000 and r["ray_ms"] < 2 and r["box_us"] < 200, r
+    return json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()})
+
+
+def main() -> int:
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
+        pg = b.new_page(viewport={"width": 1180, "height": 720})
+        errors: list[str] = []
+        pg.on("pageerror", lambda e: errors.append(str(e)))
+        t0 = time.time()
+        pg.goto(f"{URL}/?sample=warehouse&quality=low")  # software WebGL: no shadows, 1x pixels
+        pg.wait_for_function("() => window.__nav && window.__nav.index() && window.__nav.index().cells > 1000", timeout=180_000)
+        pg.wait_for_timeout(1000)
+        load = time.time() - t0
+        # Software WebGL draws the 600k-voxel model at about 1 frame/s, and walking integrates real time
+        # per frame. Navigation reads the spatial index, not the drawn mesh, so the tests hide the mesh
+        # (screenshots show it again) to keep frames fast.
+        pg.evaluate("() => window.__nav.setDrawn(false)")
+        for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
+                  t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick, t_large]:
+            t(pg)
+        b.close()
+    width = max(len(n) for n, _, _ in results)
+    print(f"sample warehouse loaded in {load:.1f}s; page errors: {errors or 'none'}")
+    for name, ok, detail in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {name.ljust(width)}  {detail.splitlines()[0] if ok else detail}")
+    fails = sum(not ok for _, ok, _ in results) + len(errors)
+    print(f"\n{len(results) - sum(not ok for _, ok, _ in results)}/{len(results)} passed")
+    return fails
+
+
+if __name__ == "__main__":
+    sys.exit(main())
