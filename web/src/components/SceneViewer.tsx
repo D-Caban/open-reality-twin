@@ -41,6 +41,8 @@ const IDLE_MS = 250
 const PREFS_KEY = 'ort.navigation.v1'
 
 export type ViewerProps = {
+  /** navigation toolbar shown (opened from the gear key on the left rail); default shown */
+  toolsOpen?: boolean
   cloud: PlyCloud | null
   pointObjectIndex: Int32Array | null
   voxels: VoxelModel | null
@@ -727,8 +729,8 @@ export function SceneViewer(props: ViewerProps) {
       {empty ? null : (
         <>
           <ViewCube ctl={ctl} />
-          <NavToolbar ctl={ctl} tool={tool} settingsOpen={settingsOpen} onOpenSettings={() => setSettingsOpen((v) => !v)} />
-          {settingsOpen && settings ? <NavSettingsPanel ctl={ctl} settings={settings} onClose={() => setSettingsOpen(false)} /> : null}
+          {props.toolsOpen !== false ? <NavToolbar ctl={ctl} tool={tool} settingsOpen={settingsOpen} onOpenSettings={() => setSettingsOpen((v) => !v)} /> : null}
+          {props.toolsOpen !== false && settingsOpen && settings ? <NavSettingsPanel ctl={ctl} settings={settings} onClose={() => setSettingsOpen(false)} /> : null}
           {settings ? (
             <NavHud ctl={ctl} tool={tool} settings={settings} following={following}
               points={{ count: props.pins?.length ?? 0, onClear: () => props.onClearPins?.() }}

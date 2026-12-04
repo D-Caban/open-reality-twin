@@ -882,8 +882,12 @@ kbd {
 .stage .nav-hud { top: max(12px, env(safe-area-inset-top, 0px)); bottom: auto; background: rgba(14, 20, 28, 0.62); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
 .stage .viewer-readout { top: auto; bottom: max(18px, env(safe-area-inset-bottom, 0px)); left: max(12px, env(safe-area-inset-left, 0px)); }
 .stage .nav-toolbar, .stage .nav-settings { background: rgba(14, 20, 28, 0.56); -webkit-backdrop-filter: blur(16px) saturate(1.3); backdrop-filter: blur(16px) saturate(1.3); }
-.stage .nav-toolbar { top: 160px; }
-.stage .nav-settings { top: 160px; max-height: calc(100% - 260px); }
+/* navigation tools open from the gear key, beside the left rail */
+.stage .nav-toolbar { top: 68px; bottom: auto; right: auto; left: calc(max(12px, env(safe-area-inset-left, 0px)) + 58px); z-index: 9; border-radius: 14px; }
+.stage .nav-tip { left: calc(100% + 10px); right: auto; }
+.stage .nav-settings { top: 68px; right: auto; left: calc(max(12px, env(safe-area-inset-left, 0px)) + 120px); z-index: 9; max-height: calc(100% - 218px); }
+.key-gear svg { transition: transform 0.3s; }
+.key-gear.on svg { transform: rotate(60deg); }
 .stage .viewcube-home { background: rgba(14, 20, 28, 0.56); }
 .stage .viewer-empty { z-index: 2; }
 
@@ -988,9 +992,9 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
   .key-label { display: none; }
   .pop { top: 114px; left: 12px; right: 12px; width: auto; max-height: calc(100% - 114px - 140px); }
   .askdock { width: calc(100% - 24px); }
-  .stage .nav-toolbar { right: 8px; }
+  .stage .nav-toolbar { left: 12px; right: auto; top: 158px !important; }
   .stage .nav-tool { width: 32px; height: 30px; }
-  .stage .nav-settings { top: 116px; right: 50px; left: 12px; width: auto; bottom: auto; max-height: calc(100% - 260px); }
+  .stage .nav-settings { inset: 158px 12px auto 58px; width: auto; max-height: calc(100% - 300px); }
   .stage .viewer-readout { display: none; }
   .sel-chip { display: none; }
   .probe-hud { display: none; }
