@@ -287,9 +287,27 @@ def _ensure_ply(job: Path, source: Path, max_points: int = 3_000_000) -> Path:
     return converted
 
 
-def _segment_worker(job: Path, req: SegmentRequest) -> None:
-    job_id = job.name
+def _segment_in_process(job: Path, req: SegmentRequest) -> None:
+    """Run the pipeline in its own process so the API keeps answering (status polls, downloads) while
+    Open3D and NumPy keep the CPU busy; one slot per ORT_MAX_RUNNING."""
+    import multiprocessing as mp
+
     with _RUN_SLOTS:
+        proc = mp.get_context("spawn").Process(target=_segment_worker, args=(str(job), req.model_dump()), daemon=True)
+        proc.start()
+        proc.join()
+        if proc.exitcode != 0:
+            meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
+            if meta.get("status") in ("queued", "running"):
+                _write_meta(job, status="failed", stage=None,
+                            error=f"Segmentation stopped unexpectedly (exit code {proc.exitcode}; out of memory?)")
+
+
+def _segment_worker(job: Path | str, req: SegmentRequest | dict) -> None:
+    job = Path(job)
+    req = req if isinstance(req, SegmentRequest) else SegmentRequest(**req)
+    job_id = job.name
+    if True:  # (indentation kept from the in-thread version)
         _write_meta(job, status="running", stage="segmenting", started_at=time.time(), error=None)
         try:
             source = next(job.glob("source.*"))
@@ -545,7 +563,7 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
     shutil.rmtree(job / "deliverables", ignore_errors=True)
     shutil.rmtree(job / "objects", ignore_errors=True)
     _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
-    thread = threading.Thread(target=_segment_worker, args=(job, body), daemon=True)
+    thread = threading.Thread(target=_segment_in_process, args=(job, body), daemon=True)
     thread.start()
     if wait:
         thread.join()
