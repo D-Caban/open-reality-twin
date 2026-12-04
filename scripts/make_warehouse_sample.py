@@ -7,6 +7,7 @@ Writes:
   scene_ft.json  the same in feet (heights from the floor): the viewer's in-browser Q&A tools
   voxels.json    voxel model (seg3d voxel_payload, feet) + "frame" (scene frame -> scan frame)
   warehouse.ply  a thinned copy of the synthetic scan, coloured like the voxel model
+  knowledge.json the knowledge graph (loads as objects, RDF triples with the OWL 2 RL closure, rule findings)
 """
 from __future__ import annotations
 
@@ -67,6 +68,12 @@ def main() -> None:
     rec["x"], rec["y"], rec["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
     rec["r"], rec["g"], rec["b"] = col[:, 0], col[:, 1], col[:, 2]
     (out / "warehouse.ply").write_bytes(header + rec.tobytes())
+    # loads (crates) as objects, then the knowledge graph (api/app/knowledge)
+    import subprocess
+    import sys
+    api = Path(__file__).resolve().parents[1] / "api"
+    subprocess.run([sys.executable, "-m", "app.knowledge", "build", "--scene-dir", str(out), "--update-scene",
+                    "--exports", str(Path(__file__).resolve().parents[1] / "samples/warehouse-knowledge")], cwd=api, check=True)
     print(json.dumps({"scan_points": len(xyz), "ply_points": len(pts), "voxels": vox["n"],
                       "objects": len(scene["objects"]), "systems": len(scene.get("systems", []))}))
 

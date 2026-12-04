@@ -1022,6 +1022,46 @@ def t_local(pg):
     return " | ".join(out)
 
 
+@check("Knowledge graph: crates are counted, filtered and found by synonym; SPARQL console; rule findings")
+def t_knowledge(pg):
+    text, _ = ask(pg, "How many crates are there?")
+    assert text.startswith("There are 337 loads (crates)"), text
+    assert "330 in rack slots, 7 on floor pallets" in text, text
+    text2, _ = ask(pg, "how many boxes in R2 on level 3")
+    assert "28 loads (crates) in R2, level 3" in text2, text2
+    text3, _ = ask(pg, "how many goods are there")
+    assert "337" in text3, text3
+    # search understands the synonym
+    bar = pg.locator("#ask-input")
+    bar.click()
+    bar.fill("crates")
+    pg.wait_for_timeout(250)
+    hit = pg.locator(".hits li button").first.inner_text()
+    assert "load" in hit.lower() and "337" in hit, hit
+    bar.fill("")
+    pg.keyboard.press("Escape")
+    # the panel: findings and a query
+    open_panel(pg, "kg")
+    findings = pg.locator(".kg-findings li").count()
+    assert findings == 4, findings
+    pg.locator(".kg-examples").select_option(index=2)  # empty slots on level 3 of R2
+    pg.locator(".pop button", has_text="Run").first.click()
+    pg.wait_for_selector(".kg-table tbody tr", timeout=5000)
+    rows = pg.locator(".kg-table tbody tr").count()
+    assert rows == 12, rows
+    pg.locator(".kg-query").fill("SELECT (COUNT(?x) AS ?n) WHERE { ?x a ort:OccupiedSlot }")
+    pg.locator(".pop button", has_text="Run").first.click()
+    pg.wait_for_timeout(200)
+    occ = pg.locator(".kg-table tbody td").first.inner_text()
+    assert occ == "330", occ
+    pg.locator(".kg-query").fill("SELECT ?x WHERE { ?x a }")
+    pg.locator(".pop button", has_text="Run").first.click()
+    err = pg.locator(".pop .status.error").inner_text()
+    assert err.startswith("SPARQL:"), err
+    close_panels(pg)
+    return f"{text.splitlines()[0]} | {text2} | {findings} findings; empty slots R2 L3: {rows}; occupied slots: {occ}"
+
+
 @check("Labels: filter query, relabel with review, crop to selection, exports (JSON and a MuJoCo scene)")
 def t_labels(pg):
     bar = pg.locator("#ask-input")
@@ -1087,7 +1127,7 @@ def main() -> int:
         for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
                   t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick,
                   t_walk_drive, t_revizto, t_raymarch, t_ask, t_measure, t_points, t_layers, t_route, t_fitcheck, t_view,
-                  t_views, t_labels, t_clash, t_local, t_large]:
+                  t_views, t_labels, t_clash, t_local, t_knowledge, t_large]:
             if ONLY and t.__name__ not in ONLY:
                 continue
             t(pg)

@@ -1072,3 +1072,21 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
 .clash-sum { margin: 0 0 0.4rem; font-size: 0.8rem; color: var(--muted); }
 .clash-setup { margin-top: 0.6rem; }
 .clash-setup summary { cursor: pointer; font-size: 0.82rem; font-weight: 600; color: var(--text); padding: 0.25rem 0; }
+
+/* ---- knowledge graph ---- */
+.kg-sum { margin: 0 0 0.5rem; font-size: 0.78rem; color: var(--muted); }
+.kg-sum strong { color: var(--text); }
+.kg-h { margin: 0.7rem 0 0.35rem; font-size: 0.8rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.kg-findings { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; }
+.kg-findings button { display: grid; grid-template-columns: auto 1fr; gap: 0.5rem; align-items: baseline; width: 100%; text-align: left; background: rgba(255, 255, 255, 0.04); color: var(--text); padding: 0.35rem 0.5rem; border-radius: 8px; font-weight: 500; font-size: 0.8rem; }
+.kg-findings b { font-size: 0.66rem; text-transform: uppercase; padding: 0.05rem 0.35rem; border-radius: 5px; background: #5c6b7a; color: #fff; }
+.kg-findings .sev-warning b { background: #e08a1e; }
+.kg-findings .sev-high b { background: #ff3b30; }
+.kg-examples { width: 100%; margin-bottom: 0.35rem; font-size: 0.8rem; }
+.kg-query { width: 100%; box-sizing: border-box; font: 0.76rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 0.45rem 0.5rem; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(0, 0, 0, 0.28); color: var(--text); resize: vertical; }
+.kg-table-wrap { max-height: 32vh; overflow: auto; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.1); }
+.kg-table { width: 100%; border-collapse: collapse; font-size: 0.74rem; font-variant-numeric: tabular-nums; }
+.kg-table th { position: sticky; top: 0; background: rgba(20, 28, 38, 0.96); text-align: left; padding: 0.3rem 0.45rem; font-weight: 600; color: var(--muted); }
+.kg-table td { padding: 0.25rem 0.45rem; border-top: 1px solid rgba(255, 255, 255, 0.06); white-space: nowrap; }
+.kg-link { background: none; padding: 0; color: #f2c27a; font: inherit; font-weight: 600; text-decoration: underline dotted; cursor: pointer; }
+.muted { color: var(--muted); }

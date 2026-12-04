@@ -273,6 +273,11 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
                     _write_voxels(job, full.points, full.colors, lab, scene)
                 except Exception as exc:  # noqa: BLE001 — the point cloud still shows without it
                     (job / "voxels.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+                _write_meta(job, stage="building knowledge graph")
+                try:
+                    _write_knowledge(job)
+                except Exception as exc:  # noqa: BLE001 — Q&A still works on the scene graph without it
+                    (job / "knowledge.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
             except Exception as exc:  # noqa: BLE001 — segmentation is still useful without Q&A
                 scene_error = f"Scene graph failed: {exc}"
 
@@ -295,6 +300,31 @@ def _write_voxels(job: Path, points: Any, colors: Any, lab: Any, scene: dict) ->
     tmp = job / "voxels.tmp"
     tmp.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
     tmp.replace(job / "voxels.json")
+
+
+def _write_knowledge(job: Path) -> dict:
+    """Loads (crates) segmented into objects, then the knowledge graph: knowledge.json for the page,
+    knowledge.ttl for RDF tools. Rewrites scene.json and voxels.json with the new objects."""
+    from seg3d.scene.render import to_imperial
+
+    from .knowledge import build_knowledge, turtle, web_payload
+    from .knowledge.instances import add_loads
+
+    scene = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+    scene_ft = to_imperial(scene)
+    vpath = job / "voxels.json"
+    if vpath.exists():
+        vox = json.loads(vpath.read_text(encoding="utf-8"))
+        add_loads(scene, scene_ft, vox)
+        (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+        vpath.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+        scene_ft = to_imperial(scene)
+    K = build_knowledge(scene_ft)
+    name = (scene.get("meta") or {}).get("name", job.name)
+    web = web_payload(K, name)
+    (job / "knowledge.json").write_text(json.dumps(web, separators=(",", ":")), encoding="utf-8")
+    (job / "knowledge.ttl").write_text(turtle(K, name), encoding="utf-8")
+    return web
 
 
 # ------------------------------------------------------------------ routes
@@ -450,6 +480,41 @@ def import_scene(body: SceneImport) -> dict[str, Any]:
     (job / "result.json").write_text(json.dumps(result), encoding="utf-8")
     return _write_meta(job, job_id=job_id, filename=Path(body.name).name, status="segmented",
                        created_at=time.time(), result=result)
+
+
+@app.get("/jobs/{job_id}/knowledge.json")
+def get_knowledge(job_id: str) -> FileResponse:
+    """The knowledge graph for the page: triples (asserted and inferred), vocabulary, rule findings."""
+    job = _job_dir(job_id)
+    path = job / "knowledge.json"
+    if not path.exists():
+        if not (job / "scene.json").exists():
+            raise HTTPException(409, "No scene graph yet: run segmentation first")
+        _write_knowledge(job)
+    return FileResponse(path, media_type="application/json")
+
+
+class SparqlRequest(BaseModel):
+    query: str = Field(..., max_length=20_000)
+
+
+@app.post("/jobs/{job_id}/sparql")
+def sparql_job(job_id: str, req: SparqlRequest) -> dict[str, Any]:
+    """SPARQL 1.1 over the job's knowledge graph (ontology + instance data), with rdflib."""
+    from .knowledge import ONTOLOGY
+    from .knowledge.rdf import have_rdflib, parse_turtle, sparql
+
+    if not have_rdflib():
+        raise HTTPException(501, "SPARQL on the server needs rdflib: pip install rdflib owlrl")
+    job = _job_dir(job_id)
+    if not (job / "knowledge.ttl").exists():
+        _write_knowledge(job)
+    data, _ = parse_turtle((job / "knowledge.ttl").read_text(encoding="utf-8"))
+    onto, _ = parse_turtle(ONTOLOGY.read_text(encoding="utf-8"))
+    try:
+        return sparql(data + onto, req.query)
+    except Exception as exc:  # noqa: BLE001 — a bad query is the client's to fix
+        raise HTTPException(400, f"SPARQL error: {exc}") from exc
 
 
 @app.post("/jobs/{job_id}/ask")

@@ -15,6 +15,8 @@ export type Box = { min: number[]; max: number[] }
 export type ObjFt = {
   id: string; class: string; bbox_min: number[]; bbox_max: number[]
   mep?: { system?: string; system_type?: string; connects_to?: string[]; holds?: string[]; supported_by?: string[]; bottom_elev_ft?: number; deflector_elev_ft?: number; size?: string }
+  /** a load's holder: a rack slot or a floor pallet */
+  storage?: { kind: string; host: string }
 }
 export type SceneFt = {
   objects: ObjFt[]
@@ -229,10 +231,12 @@ export function runClashTests(S: SceneFt, opts: RunOpts): RunResult {
       for (const z of zones) for (const a of A) {
         pairs++
         const g = axisGaps(boxOf(a), z.box)
-        if (g[0] >= 0 || g[1] >= 0) continue
+        // how far it reaches in: a load stored in a rack counts only when it overhangs the beam by 6 in
+        const reach = Math.min(-g[0], -g[1])
+        if (reach <= (a.storage?.kind === 'rack' ? 0.5 : 0.1)) continue
         const r = intersect(boxOf(a), z.box)
         found.push({ test: t.id, a: a.id, b: z.id, kind: 'clearance', amount_in: 0, at: centre(r), box: r, verified: 'boxes',
-          label: `${lbl(a)} in ${z.what}`, why: `${a.id} stands in ${z.what}${z.id.startsWith('D') ? ` (within ${fmtFtIn(tolFt)} of the opening)` : ''}.` })
+          label: `${lbl(a)} in ${z.what}`, why: a.storage?.kind === 'rack' ? `${a.id} overhangs ${fmtIn(reach * 12)} from ${a.storage.host} into ${z.what}.` : `${a.id} stands in ${z.what}${z.id.startsWith('D') ? ` (within ${fmtFtIn(tolFt)} of the opening)` : ''}.` })
       }
     }
   }

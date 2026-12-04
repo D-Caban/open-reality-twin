@@ -9,6 +9,9 @@ import type { RayHit } from './nav/SpatialIndex'
 import { checkFit, findRoute, viewObjects, whereOnScreen, WALKER, WHEELCHAIR } from './spatial/analysis'
 import { MATERIALS, physicalOf, toMJCF, type Attrs } from './spatial/physics'
 import { saveFile } from './lib/save'
+import { TripleStore, toTurtle, type KnowledgeJson, type Term } from './kg/store'
+import { plain, runSparql, type SparqlResult } from './kg/sparql'
+import { kgPrompt, kgTools } from './kg/tools'
 import { DEFAULT_TESTS, brief as clashBrief, clashSummary, fmtIn, runClashTests, toCSV, type Box as BoxFt, type Clash, type ClashTest, type RunResult, type SceneFt, type Status } from './spatial/clash'
 import {
   askScene,
@@ -16,6 +19,7 @@ import {
   fetchPreviewPly,
   fetchScene,
   fetchVoxels,
+  fetchKnowledge,
   health,
   importScene,
   objectDownloadUrl,
@@ -43,7 +47,7 @@ import {
 } from './viewer/VoxelModel'
 
 type Mode = 'landing' | 'app'
-type Panel = 'scan' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'views' | 'points' | 'info'
+type Panel = 'scan' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'kg' | 'views' | 'points' | 'info'
 type SavedView = { name: string; pos: number[]; quat: number[]; up: number[] }
 type FitInfo = {
   box: THREE.Box3; ok: boolean; clashes: { label: string; k?: number; cells: number }[]
@@ -55,6 +59,17 @@ type Pin = { name: string; p: THREE.Vector3; ft: { x: number; y: number; z: numb
 type Stored = { views?: SavedView[]; corrections?: Record<string, { from: string; to: string }>; confirmed?: string[]; attrs?: Record<string, Attrs>; pins?: { name: string; ft: { x: number; y: number; z: number } }[]; clashTests?: { id: string; on: boolean; value: number }[]; clashes?: Clash[] }
 
 const CONDITIONS = ['good', 'fair', 'poor', 'damaged']
+const SPARQL_EXAMPLES = [
+  { name: 'Loads (crates) per rack and level', q: 'SELECT ?rack ?level (COUNT(?load) AS ?loads)\nWHERE { ?load a ort:Load ; ort:storedIn ?rack ; ort:level ?level }\nGROUP BY ?rack ?level\nORDER BY ?rack ?level' },
+  { name: 'Empty slots on level 3 of R2', q: 'SELECT ?slot ?bay ?side\nWHERE {\n  ?slot ort:slotOf site:R2 ; ort:level 3 ; ort:bay ?bay ; ort:side ?side .\n  FILTER NOT EXISTS { ?load ort:inSlot ?slot }\n}\nORDER BY ?bay ?side' },
+  { name: 'Loads farthest from a door', q: 'SELECT ?load ?feet ?door\nWHERE { ?load a ort:Load ; ort:travelFt ?feet ; ort:nearestDoor ?door }\nORDER BY DESC(?feet)\nLIMIT 10' },
+  { name: 'Everything a crate is (inferred classes)', q: 'SELECT ?class\nWHERE { site:L1 a ?class }' },
+  { name: 'Synonyms the ontology knows', q: 'SELECT ?class ?word\nWHERE { ?class skos:altLabel ?word }\nORDER BY ?class' },
+  { name: 'Floor loads and their pallets', q: 'SELECT ?load ?pallet ?height\nWHERE { ?load a ort:FloorLoad ; ort:on ?pallet ; ort:heightFt ?height }' },
+  { name: 'Clearance from sprinklers down to loads', q: 'SELECT ?head ?load ((?bottom - ?top) * 12 AS ?inches)\nWHERE {\n  ?head a ort:SprinklerHead ; ort:over ?load ; ort:bottomFt ?bottom .\n  ?load a ort:Load ; ort:topFt ?top .\n}\nORDER BY ?inches\nLIMIT 10' },
+  { name: 'What hangs over each aisle', q: 'SELECT ?aisle (COUNT(?m) AS ?elements) (MIN(?z) AS ?lowestFt)\nWHERE { ?m ort:over ?aisle ; ort:bottomFt ?z . ?aisle a ort:Aisle }\nGROUP BY ?aisle' },
+  { name: 'Rule findings', q: 'SELECT ?severity ?message\nWHERE { ?f a ort:Finding ; ort:severity ?severity ; ort:message ?message }' },
+]
 const nice = (c: string) => c.replace(/_/g, ' ')
 const r1 = (v: number) => Math.round(v * 10) / 10
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -149,6 +164,12 @@ export default function App() {
   const [clashPick, setClashPick] = useState<string | null>(null)
   const [clashShow, setClashShow] = useState<'open' | 'new' | 'all'>('open')
   const clashPrev = useRef<Clash[]>([])
+  // the knowledge graph (RDF triples, asserted and inferred) and the SPARQL console
+  const [kg, setKg] = useState<TripleStore | null>(null)
+  const kgRef = useRef<TripleStore | null>(null)
+  kgRef.current = kg
+  const [sparqlText, setSparqlText] = useState(SPARQL_EXAMPLES[0].q)
+  const [sparqlOut, setSparqlOut] = useState<{ r?: SparqlResult; error?: string; ms?: number } | null>(null)
   const [review, setReview] = useState(false)
   const [includeView, setIncludeView] = useState(false)
   const [pins, setPins] = useState<Pin[]>([])
@@ -375,7 +396,8 @@ export default function App() {
   )
 
   // ------------------------------------------------------------------ Q&A: the prompt bar
-  const brain = useMemo(() => (sceneFt ? new SceneBrain(sceneFt) : null), [sceneFt])
+  const brain = useMemo(() => (sceneFt ? new SceneBrain(sceneFt, kg) : null), [sceneFt, kg])
+  const knowledgePrompt = useMemo(() => (kg ? kgPrompt(kg) : ''), [kg])
   const hits = useMemo<Hit[]>(() => (askFocus && !asking
     ? searchScene(sceneDoc, question, 7, { unit: sceneUnit, attrs: (id) => ({ ...attrs[id], reviewed: confirmed.includes(id) ? 'yes' : 'no' }) })
     : []), [sceneDoc, question, askFocus, asking, sceneUnit, attrs, confirmed])
@@ -761,6 +783,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     } },
     { name: 'point_info', description: 'The exact voxel at a point (x, y in scene feet, z in feet above the floor): whether it is occupied and by what, its voxel cell and layer, the height above the surface below, the clear height above and what is there, and objects within 5 ft.', inputSchema: { type: 'object', properties: { x_ft: { type: 'number' }, y_ft: { type: 'number' }, z_ft: { type: 'number' } }, required: ['x_ft', 'y_ft', 'z_ft'] }, execute: (i) => pageFns.current.pointInfo(Number(i.x_ft), Number(i.y_ft), Number(i.z_ft)) },
   ], [])
+  const kgToolList = useMemo(() => kgTools(() => kgRef.current), [])
 
   // ------------------------------------------------------------------ saved views and flythrough
   const saveView = () => {
@@ -822,6 +845,29 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     setFlyTo((f) => ({ box: unionOf(idx).clone().expandByScalar(1), n: (f?.n ?? 0) + 1 }))
   }, [sceneIndex, unionOf])
 
+  const runQuery = () => {
+    if (!kg) return
+    const t0 = performance.now()
+    try {
+      const r = runSparql(kg, sparqlText, { maxRows: 500 })
+      setSparqlOut({ r, ms: Math.max(1, Math.round(performance.now() - t0)) })
+      // the objects a query returns light up in the model
+      const ids = [...new Set(r.rows.flatMap((row) => Object.values(row)).filter((t): t is string => typeof t === 'string' && t.startsWith('site:')).map((t) => t.slice(5)))].filter((x) => sceneIndex.has(x))
+      if (ids.length) { setSelected(null); setSelectedScene(ids.map((x) => sceneIndex.get(x)!)); setCallouts(ids.length <= 9 ? ids : []) }
+    } catch (err) {
+      setSparqlOut({ error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+  const kgCell = (t: Term | null) => {
+    const v = plain(t)
+    if (v === null) return <span className="muted">–</span>
+    if (typeof v === 'string' && v.startsWith('site:') && sceneIndex.has(v.slice(5))) {
+      const id = v.slice(5)
+      return <button type="button" className="kg-link" onClick={() => focusRef(id)}>{id}</button>
+    }
+    return typeof v === 'number' ? (Number.isInteger(v) ? v : Math.round(v * 100) / 100) : String(v)
+  }
+
   const ask = useCallback(
     async (q: string) => {
       const text = q.trim()
@@ -853,7 +899,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             onTool: (name) => patch((x) => ({ ...x, tools: [...x.tools, name] })),
             context: view ? viewContext : undefined,
             image: view && (includeView || intent === 'view') ? () => apiRef.current?.capture(768) ?? Promise.resolve(null) : undefined,
-            pageTools: view ? pageTools : undefined,
+            pageTools: view ? (kg ? [...pageTools, ...kgToolList] : pageTools) : kg ? kgToolList : undefined,
+            knowledge: knowledgePrompt || undefined,
             pageOnly: view && (intent !== null || includeView),
             local: (qq) => (intent === 'view' ? viewAnswer() : intent === 'fit' ? fitAnswer(qq) : intent === 'clash' ? clashAnswer() : null),
           })
@@ -884,7 +931,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         askCtl.current = null
       }
     },
-    [asking, brain, jobId, apiOk, thread, sceneIndex, unionOf, includeView, viewContext, pageTools, viewAnswer, fitAnswer, routeAnswer, pointAnswer, clashAnswer],
+    [asking, brain, jobId, apiOk, thread, sceneIndex, unionOf, includeView, viewContext, pageTools, viewAnswer, fitAnswer, routeAnswer, pointAnswer, clashAnswer, kg, kgToolList, knowledgePrompt],
   )
 
   useEffect(() => {
@@ -909,6 +956,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     setSceneDoc(null)
     setSceneFt(null)
     setVoxPayload(null)
+    setKg(null)
+    setSparqlOut(null)
     setClassFilter('all')
     setCrop(null)
     setFit(null)
@@ -991,14 +1040,16 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setResult(res)
       setSelected(res.objects[0] ?? null)
       if (res.scene) {
-        const [doc, docFt, vox] = await Promise.all([
+        const [doc, docFt, vox, know] = await Promise.all([
           fetchScene<SceneDoc>(jobId).catch(() => null),
           fetchScene<unknown>(jobId, 'ft').catch(() => null),
           fetchVoxels<VoxelPayload>(jobId).catch(() => null),
+          fetchKnowledge<KnowledgeJson>(jobId),
         ])
         setSceneDoc(doc)
         setSceneFt(docFt)
         setVoxPayload(vox)
+        setKg(know ? new TripleStore(know) : null)
         if (vox) { setShowModel(true); setShowPoints(false) }
       }
     } catch (err) {
@@ -1023,8 +1074,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       // the scan itself is optional (a static host that cannot serve .ply still shows the voxel model)
       const plyR = fetch(`${SAMPLE}/warehouse.ply`).then((r) => (r.ok ? r.arrayBuffer().then(loadPly) : null)).catch(() => null)
       const [docR, ftR, voxR] = await Promise.all([get('scene.json'), get('scene_ft.json'), get('voxels.json')])
+      // the knowledge graph is optional: the model works without it
+      const knowR = fetch(`${SAMPLE}/knowledge.json`).then((r) => (r.ok ? (r.json() as Promise<KnowledgeJson>) : null)).catch(() => null)
       setBusy('Meshing the voxel model…')
-      const [doc, docFt, vox, ply] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR.json() as Promise<VoxelPayload>, plyR])
+      const [doc, docFt, vox, ply, know] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR.json() as Promise<VoxelPayload>, plyR, knowR])
+      setKg(know ? new TripleStore(know) : null)
       setCloud(ply)
       setSceneDoc(doc)
       setSceneFt(docFt)
@@ -1149,6 +1203,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     { id: 'objects', label: 'Objects', show: Boolean(sceneDoc || result), icon: <path d="M5 6h14M5 12h14M5 18h9" />, badge: sceneDoc ? String(sceneDoc.objects.length) : result ? String(result.object_count ?? 0) : undefined },
     { id: 'layout', label: 'Layout check', show: Boolean(voxels && api), icon: <path d="M4 9l8-4 8 4v7l-8 4-8-4zM4 9l8 4 8-4M12 13v7" /> },
     { id: 'clash', label: 'Clash tests', show: Boolean(sceneFt), icon: <><path d="M5 5l6 6M13 13l6 6M19 5l-6 6M11 13l-6 6" /><circle cx="12" cy="12" r="2" /></>, badge: clashOpen.length ? String(clashOpen.length) : undefined },
+    { id: 'kg', label: 'Knowledge graph', show: Boolean(kg), icon: <><circle cx="6" cy="7" r="2.2" /><circle cx="18" cy="6" r="2.2" /><circle cx="12" cy="17" r="2.2" /><path d="M8 7.5l7.9-1.1M7.2 8.9l3.7 6.3M16.9 8l-3.8 7" /></>, badge: kg?.k.findings.length ? String(kg.k.findings.length) : undefined },
     { id: 'views', label: 'Saved views', show: Boolean(api && hasModel), icon: <><path d="M4 8h3l1.5-2h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>, badge: views.length ? String(views.length) : undefined },
     { id: 'points', label: 'Points (X, Y, Z)', show: Boolean(api && voxels), icon: <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11zM12 7.5v5M9.5 10h5" />, badge: pins.length ? String(pins.length) : undefined },
     { id: 'info', label: 'Selection', show: Boolean(one || selected || selectedScene.length > 1), icon: <><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5M12 8v.01" /></> },
@@ -1592,6 +1647,59 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                 })}
               </ul>
               </details>
+            </>
+          ) : null}
+
+          {panel === 'kg' && kg ? (
+            <>
+              <p className="kg-sum">
+                <strong>{kg.size.toLocaleString()}</strong> triples · {(kg.size - kg.asserted).toLocaleString()} inferred ({kg.k.reasoner}) · rules: {kg.k.rule_engine === 'clips' ? 'CLIPS' : 'rules.clp in Python'}
+              </p>
+              {kg.k.findings.length ? (
+                <>
+                  <h3 className="kg-h">Rule findings</h3>
+                  <ul className="kg-findings">
+                    {kg.k.findings.map((f, i) => (
+                      <li key={i} className={`sev-${f.severity}`}>
+                        <button type="button" onClick={() => { const ids = [f.about, f.other].filter((x): x is string => !!x && sceneIndex.has(x)); if (ids.length) showFocus(ids) }}>
+                          <b>{f.severity}</b><span>{f.message}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+              <h3 className="kg-h">SPARQL</h3>
+              <select className="kg-examples" aria-label="Example queries" value="" onChange={(e) => { const ex = SPARQL_EXAMPLES[Number(e.target.value)]; if (ex) { setSparqlText(ex.q); setSparqlOut(null) } }}>
+                <option value="">Examples…</option>
+                {SPARQL_EXAMPLES.map((ex, i) => <option key={i} value={i}>{ex.name}</option>)}
+              </select>
+              <textarea className="kg-query" spellCheck={false} aria-label="SPARQL query" value={sparqlText} rows={6}
+                onChange={(e) => setSparqlText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runQuery() } }} />
+              <div className="row">
+                <button type="button" className="small" onClick={runQuery}>Run</button>
+                <button type="button" className="secondary small" onClick={() => void saveFile('knowledge.ttl', toTurtle(kg), 'text/turtle')}>Download Turtle</button>
+                <button type="button" className="secondary small" onClick={() => void fetch(`${SAMPLE}/ontology.ttl`).then((r) => r.text()).then((t) => saveFile('ontology.ttl', t, 'text/turtle')).catch(() => null)}>Ontology (OWL)</button>
+              </div>
+              {sparqlOut?.error ? <p className="status error">{sparqlOut.error}</p> : null}
+              {sparqlOut?.r ? (
+                sparqlOut.r.boolean !== undefined ? <p className="kg-sum"><strong>{sparqlOut.r.boolean ? 'Yes (true)' : 'No (false)'}</strong> · {sparqlOut.ms} ms</p> : (
+                  <>
+                    <p className="kg-sum">{sparqlOut.r.rows.length} row{sparqlOut.r.rows.length === 1 ? '' : 's'}{sparqlOut.r.truncated ? ' (first 500)' : ''} · {sparqlOut.ms} ms</p>
+                    <div className="kg-table-wrap">
+                      <table className="kg-table">
+                        <thead><tr>{sparqlOut.r.vars.map((v) => <th key={v}>?{v}</th>)}</tr></thead>
+                        <tbody>
+                          {sparqlOut.r.rows.slice(0, 200).map((row, i) => (
+                            <tr key={i}>{sparqlOut.r!.vars.map((v) => <td key={v}>{kgCell(row[v])}</td>)}</tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )
+              ) : null}
             </>
           ) : null}
 

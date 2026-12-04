@@ -10,3 +10,9 @@ scipy>=1.10
 #   pip install -e "../../Segmentation_Multi-Order-RANSAC-DBSCAN[all]"
 # (after PR #4 merges, drop "@mep-segmentation"). Open3D on Linux may need:
 #   export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"
+# knowledge graph (app/knowledge): networkx is required; the rest are optional upgrades of built-in fallbacks
+networkx>=3.2
+# rdflib>=7.0     # SPARQL 1.1 on the server (POST /jobs/{id}/sparql) and `python -m app.knowledge sparql`
+# owlrl>=6.0      # full OWL 2 RL closure (`build --owlrl`) instead of the built-in subset
+# clipspy>=1.0    # the CLIPS engine for rules.clp (PyCLIPS is Python 2 only); rules.py runs them otherwise
+# PostgreSQL: `build --postgres DSN` loads through the psql client, no Python driver needed

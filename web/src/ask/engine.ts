@@ -63,6 +63,8 @@ export type AskOpts = {
   pageOnly?: boolean
   /** answer here when Claude is not available (page-only questions) */
   local?: (q: string) => Answer | null
+  /** what the knowledge graph holds, for the prompt */
+  knowledge?: string
 }
 
 type SampleFn = ((input: unknown, opts?: Record<string, unknown>) => Promise<{ text: string; truncated?: boolean }>) & { limits?: () => Promise<{ images?: unknown; tools?: { maxCount: number } } | null> }
@@ -119,7 +121,7 @@ export function compact(v: unknown, budget = 9000): unknown {
 }
 
 /** The page's own tools first, then the geometry tools most questions need. */
-const TOOL_ORDER = ['whats_in_view', 'run_clash_tests', 'list_clashes', 'show_clash', 'route_to', 'check_fit', 'point_info', 'get_scene_summary', 'list_objects', 'get_object', 'list_systems', 'get_system', 'lowest_overhead', 'clearance_at', 'objects_near', 'distance_between', 'get_aisles', 'rack_utilization', 'find_empty_slots', 'find_free_floor', 'get_doors', 'check_vehicle_routes', 'list_spaces', 'set_clash_status']
+const TOOL_ORDER = ['sparql_query', 'describe_entity', 'whats_in_view', 'run_clash_tests', 'list_clashes', 'show_clash', 'route_to', 'check_fit', 'point_info', 'get_scene_summary', 'list_objects', 'get_object', 'list_systems', 'get_system', 'lowest_overhead', 'clearance_at', 'objects_near', 'distance_between', 'get_aisles', 'rack_utilization', 'find_empty_slots', 'find_free_floor', 'get_doors', 'check_vehicle_routes', 'list_spaces', 'set_clash_status']
 
 /** Claude declined for this view (consent refused, disabled): stop asking it. */
 let claudeOff: string | null = null
@@ -137,10 +139,10 @@ export class SceneBrain {
   readonly ids: Set<string>
   readonly local: ReturnType<typeof makeLocalMind>
 
-  constructor(sceneFt: unknown) {
+  constructor(sceneFt: unknown, kg?: import('../kg/store').TripleStore | null) {
     this.tools = makeTools(sceneFt)
     this.vm = makeVoxelMind(sceneFt, this.tools)
-    this.local = makeLocalMind(sceneFt as Parameters<typeof makeLocalMind>[0])
+    this.local = makeLocalMind(sceneFt as Parameters<typeof makeLocalMind>[0], kg)
     this.ids = new Set(((sceneFt as { objects?: { id: string }[] })?.objects ?? []).map((o) => o.id))
     for (const s of (sceneFt as { systems?: { id: string }[] })?.systems ?? []) this.ids.add(s.id)
   }
@@ -189,7 +191,7 @@ export class SceneBrain {
       tools.splice(max)
       const ctx = opts.context?.() ?? ''
       const intent = pageIntent(q)
-      const turns = [{ role: 'user', content: this.vm.PROMPT() + (opts.pageTools?.length ? PAGE_PROMPT : '') + SHORT_PROMPT + (ctx ? `\n\n${ctx}` : '') }, ...history.slice(-6), { role: 'user', content: q }]
+      const turns = [{ role: 'user', content: this.vm.PROMPT() + (opts.pageTools?.length ? PAGE_PROMPT : '') + (opts.knowledge ?? '') + SHORT_PROMPT + (ctx ? `\n\n${ctx}` : '') }, ...history.slice(-6), { role: 'user', content: q }]
       // the picture of the view, for questions about it (Pts3D-LLM: image + 3-D grounding)
       let images: Blob[] | undefined
       if (opts.image) {

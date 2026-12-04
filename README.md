@@ -198,6 +198,46 @@ Everything lives in the translucent keys on the left and the prompt bar at the b
 Claude in the page gets the same abilities as tools (`whats_in_view`, `route_to`, `check_fit`, `point_info`) beside the
 VoxelMind geometry tools, and the current view (camera and visible objects, smallest first) and your pins in its context.
 
+### Knowledge graph: semantics, SPARQL, reasoning and rules
+
+The segmentation labels voxels by class; the knowledge layer (`api/app/knowledge/`) turns that into something the AI can
+count, relate and reason over.
+
+1. **Instances from the labels** (`instances.py`). Stored goods are segmented into objects: each rack load goes to the pallet
+   slot nearest to it (distances scaled by bay width, level height and rack depth), and the load on a floor pallet is split
+   from the pallet's deck. Voxels are relabelled, so every crate can be selected, counted and highlighted. On the sample:
+   337 loads, 330 in rack slots and 7 on floor pallets; the voxels agree with the slot occupancy record in all 480 slots.
+2. **A networkx graph** (`graph.py`) of objects, rack slots, systems, aisles, doors and spaces, with spatial relations worked
+   out by sweep-and-prune: `storedIn`, `inSlot`, `on`, `partOf`, `connectsTo`, `hangsFrom`, `over` (with clearances),
+   `adjacentTo`, `inAisle`, `accessedFrom`, `nearestDoor`, and graph analytics: walking distance to the nearest door
+   (Dijkstra over the aisles) and connectivity of each MEP system.
+3. **An OWL ontology** (`ontology.ttl`, OWL 2 RL, aligned with W3C BOT): the class hierarchy, properties (inverse, transitive,
+   symmetric, domains and ranges), synonyms as `skos:altLabel` (a *crate*, *box* or *carton* is an `ort:Load`), and defined
+   classes such as `ort:LoadedPallet ≡ Pallet ⊓ ∃supports.Load` and `ort:OccupiedSlot`.
+4. **RDF and reasoning** (`rdf.py`): the graph as triples, the OWL 2 RL closure materialized (built in, or `owlrl` with
+   `--owlrl`), Turtle out; with **rdflib** installed, SPARQL on the server (`POST /jobs/{id}/sparql`) and on the command line.
+5. **Expert rules** (`rules.clp`, CLIPS): rack capacity, empty pallets, sprinkler clearance to storage, tall floor stacks,
+   obstructions in aisles, aisle headroom, stray MEP parts. They run in CLIPS with **clipspy** installed (the maintained
+   binding; PyCLIPS is Python 2 only), and otherwise in Python with the thresholds read from `rules.clp`.
+6. **PostgreSQL** (`postgres.py`, through `psql`): tables of objects, triples (asserted and inferred), findings and labels;
+   views `ort.class_counts`, `ort.class_tree` (a recursive CTE), `ort.load_locations`, and `ort.count_of('crates')`.
+
+```bash
+cd api
+python -m app.knowledge build --scene-dir ../web/public/samples/warehouse --update-scene \
+    --exports ../samples/warehouse-knowledge --postgres postgresql://user:pass@localhost/db
+python -m app.knowledge sql --postgres postgresql://user:pass@localhost/db "select * from ort.count_of('crates')"
+python -m app.knowledge sparql --scene-dir ../samples/warehouse-knowledge \
+    "SELECT ?rack (COUNT(?l) AS ?n) WHERE { ?l a ort:Load ; ort:storedIn ?rack } GROUP BY ?rack"   # needs rdflib
+python -m pytest tests/test_knowledge.py -q          # ORT_TEST_PG=<dsn> also tests PostgreSQL
+```
+
+The API builds the same for every uploaded scan. In the page, **Knowledge graph** (left keys) lists the rule findings and
+has a SPARQL console with examples. The page runs SPARQL itself over the triples: SELECT and ASK, OPTIONAL, UNION, FILTER,
+[NOT] EXISTS, BIND, VALUES, property paths, GROUP BY and aggregates, in milliseconds. Claude gets `sparql_query` and
+`describe_entity` and a summary of the vocabulary, and the built-in model, search and Claude all understand the synonyms.
+Exports: `knowledge.ttl` and `ontology.ttl` (Protégé, GraphDB, rdflib), `knowledge.graphml` (Gephi, yEd, Neo4j).
+
 Ideas taken from, with thanks (this project is not affiliated with any of them):
 
 - **Pts3D-LLM** ([arXiv 2506.05689](https://arxiv.org/abs/2506.05689)): grounding language in 3-D by fusing image patches with
@@ -214,8 +254,8 @@ Ideas taken from, with thanks (this project is not affiliated with any of them):
 
 ## Demo data
 
-- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan); rebuild with
-  `python scripts/make_warehouse_sample.py` (needs seg3d)
+- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan, knowledge
+  graph); rebuild with `python scripts/make_warehouse_sample.py` (needs seg3d), then the knowledge build above
 - Built-in sample: `web/public/samples/demo-room.ply`
 - Larger Gaussian smoke: Faber House Graphdeco PLY (local), e.g.  
   `Faber_House_8M/Train_Splat/point_cloud_2.ply` (~2M Gaussians — expect longer segment times / more RAM)

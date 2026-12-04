@@ -1,4 +1,5 @@
 /** Instant search over the scene graph for the prompt bar: ids, classes, MEP systems and sizes. */
+import { classOfWord } from '../kg/words'
 import type { SceneDoc } from '../viewer/VoxelModel'
 
 export type Hit = { key: string; label: string; sub: string; indices: number[]; colour?: string }
@@ -72,11 +73,12 @@ export function searchScene(doc: SceneDoc | null, query: string, limit = 7, opts
   }
   // a class: "rack", "column", "duct", "light"
   const classes = new Map<string, number[]>()
+  const named = q.length > 2 ? classOfWord(q) : null // "crates", "boxes", "luminaires": the ontology's synonyms
   objs.forEach((o, k) => {
     const c = o.class.toLowerCase()
-    if (nice(c).includes(q) || (q.length > 3 && q.endsWith('s') && nice(c).includes(q.slice(0, -1)))) classes.set(c, [...(classes.get(c) ?? []), k])
+    if (nice(c).includes(q) || (q.length > 3 && q.endsWith('s') && nice(c).includes(q.slice(0, -1))) || named === c) classes.set(c, [...(classes.get(c) ?? []), k])
   })
-  for (const [c, idx] of classes) out.push({ key: `cls:${c}`, label: `All ${nice(c)}s`, sub: `${idx.length} in the model`, indices: idx })
+  for (const [c, idx] of classes) out.push({ key: `cls:${c}`, label: named === c && !nice(c).includes(q.replace(/e?s$/, '')) ? `All ${nice(c)}s (${q})` : `All ${nice(c)}s`, sub: `${idx.length} in the model`, indices: idx })
   // ids and sizes: "r2", "m14", '4"', "24 x 16"
   objs.forEach((o, k) => {
     const id = o.id.toLowerCase()

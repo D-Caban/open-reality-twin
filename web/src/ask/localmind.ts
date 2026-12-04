@@ -7,10 +7,13 @@
  * Anything it does not recognise goes on to the rule router (voxelmind) and then to Claude.
  */
 import { ftIn } from './tools.js'
+import { classInText } from '../kg/words'
+import type { TripleStore } from '../kg/store'
 
 type Obj = {
   id: string; class: string; bbox_min: number[]; bbox_max: number[]; dims?: { length: number; depth: number; height: number }
   mep?: { system?: string; bottom_elev_ft?: number; top_elev_ft?: number; size?: string; length_ft?: number }
+  storage?: { kind: 'rack' | 'pallet'; host: string; bay?: number; level?: number; side?: string; pos?: number }
 }
 type Sys = { id: string; type: string; label: string; elements: string[] }
 type Scene = { objects: Obj[]; systems?: Sys[]; aisles?: { id: string }[]; doors?: { id: string; width: number; height?: number }[] }
@@ -28,6 +31,8 @@ const SYSTEM_WORDS: [RegExp, string][] = [
 ]
 
 const CLASS_WORDS: [RegExp, string][] = [
+  // goods first: "pallet loads" are loads, "how many crates / boxes / cartons" too
+  [/\b(crates?|box(es)?|cartons?|cases|totes?|packages?|parcels?|loads|load|goods|inventory|stock|items?|products?|merchandise)\b/, 'load'],
   [/\b(racks?|racking|shelving|shelves|rack rows?)\b/, 'rack'],
   [/\b(columns?|pillars?|posts?)\b/, 'column'],
   [/\b(forklifts?|lift trucks?|reach trucks?)\b/, 'forklift'],
@@ -47,7 +52,7 @@ const nice = (c: string) => c.replace(/_/g, ' ')
 const plural = (n: number, w: string) => `${n} ${nice(w)}${n === 1 ? '' : /s$|sh$|ch$/.test(w) ? 'es' : 's'}`
 const list = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`)
 
-export function makeLocalMind(S: Scene) {
+export function makeLocalMind(S: Scene, kg?: TripleStore | null) {
   const byId = new Map(S.objects.map((o) => [o.id, o]))
   const systems = S.systems ?? []
   const low = (o: Obj) => o.mep?.bottom_elev_ft ?? o.bbox_min[2]
@@ -124,7 +129,36 @@ export function makeLocalMind(S: Scene) {
     }
 
     // how many
-    if (/\bhow many\b|\bcount\b|\bnumber of\b/.test(s)) {
+    if (/\bhow many\b|\bcount\b|\bnumber of\b|\btotal\b/.test(s)) {
+      // loads (crates, boxes): where they are stored narrows the count
+      if (cls === 'load') {
+        const rack = s.match(/\b(r\d+)\b/)?.[1]?.toUpperCase()
+        const pallet = s.match(/\b(p\d+)\b/)?.[1]?.toUpperCase()
+        const level = Number(s.match(/\blevel\s*(\d+)/)?.[1] ?? NaN)
+        const bay = Number(s.match(/\bbay\s*(\d+)/)?.[1] ?? NaN)
+        const side = s.match(/\bside\s*([ab])\b/)?.[1]?.toUpperCase()
+        const floor = /\b(on the floor|floor|on pallets|floor pallets?)\b/.test(s) && !rack
+        const inRacks = /\b(in (the )?racks?|racked|on (the )?shel(f|ves))\b/.test(s) && !rack
+        const all = S.objects.filter((o) => o.class === 'load')
+        const hit = all.filter((o) => {
+          const st = o.storage
+          if (rack && (st?.kind !== 'rack' || st.host !== rack)) return false
+          if (pallet && (st?.kind !== 'pallet' || st.host !== pallet)) return false
+          if (floor && st?.kind !== 'pallet') return false
+          if (inRacks && st?.kind !== 'rack') return false
+          if (!Number.isNaN(level) && st?.level !== level) return false
+          if (!Number.isNaN(bay) && st?.bay !== bay) return false
+          if (side && st?.side !== side) return false
+          return true
+        })
+        const where = [rack && `in ${rack}`, pallet && `on ${pallet}`, floor && 'on floor pallets', inRacks && 'in the racks', !Number.isNaN(bay) && `bay ${bay}`, !Number.isNaN(level) && `level ${level}`, side && `side ${side}`].filter(Boolean).join(', ')
+        const racked = hit.filter((o) => o.storage?.kind === 'rack').length
+        const lead = `There ${hit.length === 1 ? 'is' : 'are'} ${plural(hit.length, 'load')} (crates)${where ? ` ${where}` : ''}.`
+        const byHost: Record<string, number> = {}
+        for (const o of hit) byHost[o.storage?.host ?? '?'] = (byHost[o.storage?.host ?? '?'] ?? 0) + 1
+        const split = where ? '' : `\n${racked} in rack slots, ${hit.length - racked} on floor pallets. By holder: ${Object.entries(byHost).filter(([h]) => h.startsWith('R')).map(([h, n]) => `${h} ${n}`).join(', ')}.`
+        return { lead, text: `${lead}${split}`, ids: hit.map((o) => o.id), focus: hit.length <= 9 ? hit.map((o) => o.id) : [], tools: ['list_objects'] }
+      }
       if (sys.length && cls) {
         const els = sys.flatMap((x) => x.elements).map((e) => byId.get(e)).filter((o): o is Obj => !!o && o.class === cls)
         const lead = `${sys.map((x) => x.id).join(' and ')} has ${plural(els.length, cls)}.`
@@ -161,6 +195,21 @@ export function makeLocalMind(S: Scene) {
       const what = cls ? nice(cls) : `${sys.map((x) => x.id).join(' / ')} element`
       const lead = `The ${sup[1]} ${what} is ${best.id}${best.mep?.size ? ` (${best.mep.size})` : ''}, ${say(best)}.`
       return { lead, text: lead, ids: [best.id], focus: [best.id], tools: ['list_objects'] }
+    }
+
+    // a word the ontology knows (a synonym, or a broader or inferred class): count its instances in the graph
+    if (!cls && kg && /\bhow many\b|\bcount\b|\bnumber of\b|\b(where|show|find|highlight|list)\b/.test(s)) {
+      const hitC = classInText(s, kg)
+      if (hitC?.ort) {
+        const cid = kg.id(hitC.ort), tid = kg.id('rdf:type')
+        if (cid !== undefined && tid !== undefined) {
+          const xs = [...kg.match(undefined, tid, cid)].map(([x]) => kg.terms[x]).filter((t): t is string => typeof t === 'string' && t.startsWith('site:')).map((t) => t.slice(5))
+          const label = kg.k.vocab.classes[hitC.ort]?.label ?? hitC.word
+          const lead = `There ${xs.length === 1 ? 'is' : 'are'} ${xs.length} ${xs.length === 1 ? label : label.endsWith('s') ? label : `${label}s`} in the knowledge graph${xs.length && xs.length <= 9 ? `: ${list(xs)}` : ''}.`
+          const inScene = xs.filter((x) => byId.has(x))
+          return { lead, text: `${lead}\nCounted as ${hitC.ort} after reasoning (subclasses and inferred classes included).`, ids: inScene, focus: inScene.length <= 9 ? inScene : [], tools: ['sparql_query'] }
+        }
+      }
     }
 
     // where is / show me a class

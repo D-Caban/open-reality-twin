@@ -184,3 +184,13 @@ export async function importScene(scene: unknown, name: string): Promise<{ job_i
     body: JSON.stringify({ scene, name }),
   }))
 }
+
+/** The job's knowledge graph (knowledge.json), or null when the server has none. */
+export async function fetchKnowledge<T>(jobId: string): Promise<T | null> {
+  try {
+    const r = await fetch(`${API_BASE}/jobs/${jobId}/knowledge.json`)
+    return r.ok ? ((await r.json()) as T) : null
+  } catch {
+    return null
+  }
+}

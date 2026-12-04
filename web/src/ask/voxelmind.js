@@ -55,7 +55,7 @@ export function makeVoxelMind(S, TOOLS) {
   
   function collect(res,ids,marks){
     const walk=v=>{ if(Array.isArray(v))return v.forEach(walk); if(v&&typeof v==='object'){
-        if(typeof v.id==='string'&&/^[RCFPUM]\d+$/.test(v.id))ids.add(v.id);
+        if(typeof v.id==='string'&&/^[RCFPUML]\d+$/.test(v.id))ids.add(v.id);
         if(typeof v.id==='string'&&Array.isArray(v.elements)&&SYS[v.id]) SYS[v.id].elements.forEach(e=>ids.add(e));
         if(typeof v.rack==='string')ids.add(v.rack); ['between','obstructions'].forEach(k=>Array.isArray(v[k])&&v[k].forEach(x=>ids.add(x)));
         if(Array.isArray(v.center)&&v.center.length===3)marks.push({p:v.center,r:1.1});
