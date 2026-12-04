@@ -399,12 +399,18 @@ def preview_ply(job_id: str) -> FileResponse:
 
 
 @app.get("/jobs/{job_id}/scene")
-def get_scene(job_id: str) -> dict[str, Any]:
+def get_scene(job_id: str, units: str = "m") -> dict[str, Any]:
+    """The scene graph; `?units=ft` in feet with heights from the floor (the viewer's in-browser tools)."""
     job = _job_dir(job_id)
     path = job / "scene.json"
     if not path.exists():
         raise HTTPException(409, "No scene graph yet: run segmentation first")
-    return json.loads(path.read_text(encoding="utf-8"))
+    scene = json.loads(path.read_text(encoding="utf-8"))
+    if units == "ft":
+        from seg3d.scene.render import to_imperial
+
+        return to_imperial(scene)
+    return scene
 
 
 @app.get("/jobs/{job_id}/voxels.json")
@@ -450,7 +456,7 @@ def import_scene(body: SceneImport) -> dict[str, Any]:
 def ask_job(job_id: str, req: AskRequest) -> dict[str, Any]:
     from seg3d.scene import ask
 
-    scene = get_scene(job_id)
+    scene = get_scene(job_id, units="m")
     history = [{"role": h.get("role"), "content": str(h.get("content", ""))[:4000]}
                for h in req.history if h.get("role") in ("user", "assistant")]
     question = question_to_metric(req.question) if req.units == "imperial" else req.question
@@ -477,7 +483,7 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
     if not (out / name).exists():
         from seg3d.scene.deliver import write_deliverables
 
-        write_deliverables(get_scene(job_id), out)
+        write_deliverables(get_scene(job_id, units="m"), out)
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 

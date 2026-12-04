@@ -68,6 +68,17 @@ def pick(pg, x, y):
     return pg.evaluate("([x, y]) => { const h = window.__nav.ctl.pick(x, y); return h ? {p: h.point.toArray(), d: h.distance, payload: h.payload} : null }", [x, y])
 
 
+def open_panel(pg, key):
+    """Open a pop-up panel from its key (left side), unless it is open already."""
+    if pg.locator(f'[data-key="{key}"][aria-pressed="true"]').count() == 0:
+        pg.locator(f'[data-key="{key}"]').click()
+        pg.wait_for_timeout(150)
+
+
+def close_panels(pg):
+    pg.locator(".pop-close").click() if pg.locator(".pop-close").count() else None
+
+
 def set_tool(pg, key):
     pg.locator(".viewer canvas").first.focus()
     pg.keyboard.press(key)
@@ -253,7 +264,9 @@ def t_zoom_window(pg):
 @check("Fit to View frames the selection, then the whole model")
 def t_fit(pg):
     pose(pg, *OVERVIEW)
+    open_panel(pg, "objects")
     pg.locator('[data-object-id="R1"]').click()
+    close_panels(pg)
     pg.locator('[data-tool="fit"]').click()
     settle(pg)
     box = canvas_box(pg)
@@ -339,6 +352,7 @@ def t_walk_collision(pg):
 
 @check("Walk collision: columns and racks block too, the walker slides along them")
 def t_walk_rack(pg):
+    open_panel(pg, "objects")
     racks = pg.evaluate("""() => {
         const out = []
         document.querySelectorAll('[data-object-id^="R"]').forEach(e => out.push(e.dataset.objectId))
@@ -346,6 +360,7 @@ def t_walk_rack(pg):
     assert racks, "no racks in the list"
     # stand south of the first rack (from its world box) and walk north into it
     pg.locator(f'[data-object-id="{racks[0]}"]').click()
+    close_panels(pg)
     rb = pg.evaluate("() => { const b = window.__nav.ctl.hooks.selectionBounds(); return [b.min.toArray(), b.max.toArray()] }")
     pg.evaluate("() => window.__nav.ctl.hooks.onSelect(null, {shift:false, ctrl:false})")
     x = (rb[0][0] + rb[1][0]) / 2
@@ -655,7 +670,9 @@ def t_raymarch(pg):
                 pts.append((box["width"] / 2 + dx, box["height"] / 2 + dy))
     assert len(pts) >= 10, "too few model pixels"
     raster = [pg.evaluate("([x, y]) => window.__nav.pixel(x, y)", list(p)) for p in pts]
+    open_panel(pg, "display")
     pg.locator(".chip", has_text="Ray-marched").click()
+    close_panels(pg)
     pg.wait_for_timeout(500)
     tris = pg.evaluate("() => window.__nav.bench(1).triangles")
     ray = [pg.evaluate("([x, y]) => window.__nav.pixel(x, y)", list(p)) for p in pts]
@@ -672,9 +689,40 @@ def t_raymarch(pg):
     hold_key(pg, "w", 800)
     assert dist(p0, state(pg)["position"]) > 0.3, "walk did not move in ray-marched mode"
     pg.evaluate("() => window.__nav.setDrawn(true)")
+    open_panel(pg, "display")
     pg.locator(".chip", has_text="Ray-marched").click()
+    close_panels(pg)
     pg.evaluate("() => { window.__nav.ctl.setTool('orbit'); window.__nav.setDrawn(false) }")
     return f"{tris} triangles; {close:.0%} of {len(pts)} model pixels match the raster colours (median diff {sorted(diffs)[len(diffs) // 2]})"
+
+
+@check("Prompt bar: search finds and flies to objects; questions are answered and highlight what they name")
+def t_ask(pg):
+    pose(pg, *OVERVIEW)
+    bar = pg.locator("#ask-input")
+    bar.click()
+    pg.keyboard.type("FP1")
+    pg.wait_for_timeout(200)
+    first = pg.locator(".hits li button").first.inner_text()
+    assert "sprinkler" in first.lower(), first
+    p0 = state(pg)["position"]
+    pg.locator(".hits li button").first.dispatch_event("mousedown")
+    settle(pg)
+    sel = pg.evaluate("() => { const b = window.__nav.ctl.hooks.selectionBounds(); return b ? b.getSize(new b.min.constructor()).toArray() : null }")
+    assert sel and dist(p0, state(pg)["position"]) > 1, "search result was not selected and framed"
+    bar.click()
+    pg.keyboard.type("What is the lowest thing hanging over A2?")
+    pg.keyboard.press("Enter")
+    pg.wait_for_function("() => document.querySelector('.thread .t-a small')", timeout=20000)
+    answer = pg.locator(".thread .t-a p").last.inner_text()
+    meta = pg.locator(".thread .t-a small").last.inner_text()
+    assert "M144" in answer and "24′ 11″" in answer, answer
+    assert "1 highlighted" in meta, meta
+    chip = pg.locator(".sel-chip").inner_text()
+    assert "M144" in chip, chip
+    pg.locator('.sel-chip button[aria-label="Clear selection"]').click()
+    pg.locator('.ask-icon').click()  # fold the answers away for the next tests
+    return f"search 'FP1' -> {first.splitlines()[0]}; answer: {answer[:80]} ({meta})"
 
 
 @check("Large scene: index build, picking and collision stay fast")
@@ -730,7 +778,7 @@ def main() -> int:
         pg.evaluate("() => window.__nav.setDrawn(false)")
         for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
                   t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick,
-                  t_walk_drive, t_revizto, t_raymarch, t_large]:
+                  t_walk_drive, t_revizto, t_raymarch, t_ask, t_large]:
             t(pg)
         b.close()
     width = max(len(n) for n, _, _ in results)

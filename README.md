@@ -11,6 +11,13 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 - **Navisworks-style navigation** (behaviour, not Autodesk's artwork): a vertical toolbar with Select, Orbit, Free Orbit, Pan, Zoom, Zoom Window, Fit to View, Walk, Fly, Look Around and Look At, each with a tooltip, keyboard shortcut and active state; a ViewCube (6 faces, 12 edges, 8 corners, animated, Home); a walk / fly HUD with **Exit to Orbit**. See [Navigation](#navigation).
 - **Voxel model** (VoxelMind): exposed faces only, per-corner ambient occlusion, thin voxel edges, sun shadows, sky and filmic tone mapping; colour by materials / scan colour, class or **MEP system**; section by height. The point cloud draws as round, shaded points with level of detail while the camera moves.
 - **Sample warehouse** built in (seg3d's synthetic scan: racks, columns, dock doors and 8 MEP systems) — `?sample=warehouse`
+- **Workspace:** the model fills the screen; panels (scan & files, display, MEP systems, objects, selection) are
+  translucent keys on the left that open as pop-ups, so nothing covers the model until you ask for it
+- **Prompt bar** (bottom centre): type to search the model instantly (ids like R2 or M14, classes, MEP systems, sizes;
+  ↑↓ + Enter flies to a result), or ask a question in plain language. Answers come from the seg3d API when it runs;
+  otherwise from Claude in the page (the artifact runtime's `sample` capability) calling the VoxelMind geometry tools
+  in the browser (`web/src/ask/`, ported from seg3d's `web/tools.js`); otherwise from the same tools behind an offline
+  rule router. Objects an answer names are highlighted and framed
 - Imperial units throughout the UI (feet and inches); answers from the API are converted too
 - Optional **section by height**
 - Local **FastAPI** job that runs `seg3d selectables` (plane RANSAC + residual graph/DBSCAN → object PLYs + manifest)
@@ -168,7 +175,7 @@ Not supported yet: 360° imagery; meshes are sampled to points by the API rather
 
 ## Demo data
 
-- Sample warehouse: `web/public/samples/warehouse/` (scene graph, voxel model, 600k-point scan); rebuild with
+- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan); rebuild with
   `python scripts/make_warehouse_sample.py` (needs seg3d)
 - Built-in sample: `web/public/samples/demo-room.ply`
 - Larger Gaussian smoke: Faber House Graphdeco PLY (local), e.g.  

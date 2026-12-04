@@ -3,7 +3,8 @@
     python scripts/make_warehouse_sample.py            # needs seg3d (pip install -e path/to/seg3d[all])
 
 Writes:
-  scene.json     VoxelMind scene graph (metric, Z-up scene frame): objects, MEP systems, Q&A source
+  scene.json     VoxelMind scene graph (metric, Z-up scene frame): objects, MEP systems, API Q&A source
+  scene_ft.json  the same in feet (heights from the floor): the viewer's in-browser Q&A tools
   voxels.json    voxel model (seg3d voxel_payload, feet) + "frame" (scene frame -> scan frame)
   warehouse.ply  a thinned copy of the synthetic scan, coloured like the voxel model
 """
@@ -24,7 +25,7 @@ def main() -> None:
     a = ap.parse_args()
 
     from seg3d.scene import build_scene
-    from seg3d.scene.render import voxel_payload
+    from seg3d.scene.render import to_imperial, voxel_payload
     from seg3d.scene.synth import make_warehouse
 
     out = Path(a.out)
@@ -36,6 +37,7 @@ def main() -> None:
     vox = voxel_payload(P, lab, scene, vs=0.1)
     vox["frame"] = {"rotation_to_zup": scene["frame"]["rotation_to_zup"], "floor_z_m": scene["envelope"]["floor_z"]}
     (out / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+    (out / "scene_ft.json").write_text(json.dumps(to_imperial(scene), separators=(",", ":")), encoding="utf-8")
     (out / "voxels.json").write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
 
     # point colours from the voxel model (the synthetic scan has none)

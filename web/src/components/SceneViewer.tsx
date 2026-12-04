@@ -42,6 +42,8 @@ export type ViewerProps = {
   shadows: boolean
   /** voxel model: rasterised greedy chunks, or ray-marched through the 3-D texture */
   renderMode: RenderMode
+  /** frame this box (search results, answers); `n` changes for each request */
+  flyTo?: { box: THREE.Box3; n: number } | null
   /** selected segmented object (point cloud) */
   selectedSeg: number | null
   /** selected scene objects (voxel model) */
@@ -224,6 +226,15 @@ function World(props: WorldProps) {
       ctl.setPivot(b.getCenter(new THREE.Vector3()))
     }
   }, [built, voxels, cloud, camera])
+
+  // ------------------------------------------------------------ fly to a search result / answer
+  useEffect(() => {
+    const ctl = props.ctlRef.current
+    if (!ctl || !props.flyTo || props.flyTo.box.isEmpty()) return
+    if (ctl.tool === 'walk' || ctl.tool === 'fly' || ctl.tool === 'lookAround') ctl.setTool('orbit')
+    ctl.frameBox(props.flyTo.box.clone().expandByScalar(0.3))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.flyTo])
 
   // ------------------------------------------------------------ section planes
   const planes = useMemo(() => [new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Plane(new THREE.Vector3(0, -1, 0), 0)], [])

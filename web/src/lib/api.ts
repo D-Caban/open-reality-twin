@@ -166,8 +166,8 @@ async function json<T>(res: Response): Promise<T> {
 }
 
 /** Full VoxelMind scene graph (metric, Z-up scene frame) of a segmented job. */
-export async function fetchScene<T>(jobId: string): Promise<T> {
-  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/scene`))
+export async function fetchScene<T>(jobId: string, units: 'm' | 'ft' = 'm'): Promise<T> {
+  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
 }
 
 /** Voxel model built with the scene graph. */
