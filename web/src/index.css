@@ -1007,3 +1007,42 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
   .key { width: 40px; height: 40px; border-radius: 12px; }
   .pop { top: 158px; max-height: calc(100% - 158px - 140px); }
 }
+
+/* ---- short answers, pointed at in the model ---- */
+.callout {
+  position: absolute; left: 0; top: 0; display: none; pointer-events: auto; cursor: pointer;
+  padding: 0.12rem 0.45rem 0.12rem 0.14rem; border-radius: 999px; white-space: nowrap;
+  background: rgba(10, 15, 22, 0.86); border: 1px solid rgba(242, 173, 76, 0.75); color: #f6e3c4;
+  font-family: inherit; font-size: 0.74rem; font-weight: 600; line-height: 1.2; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.callout b, .ref b {
+  display: inline-grid; place-items: center; min-width: 1.25rem; height: 1.25rem; margin-right: 0.3rem;
+  border-radius: 999px; background: #f2ad4c; color: #1a1206; font-size: 0.72rem; font-weight: 700;
+}
+.callout.on { border-color: #fff; color: #fff; transform-origin: center; z-index: 2; }
+.callout.on b { background: #fff; }
+.callout:focus-visible, .ref:focus-visible, .t-btn:focus-visible { outline: 2px solid #f2ad4c; outline-offset: 2px; }
+
+.t-lead { margin: 0; line-height: 1.5; font-size: 0.95rem; }
+.t-lead strong, .t-more strong { color: #fff; font-weight: 650; }
+.thread li.past .t-lead { color: var(--muted); font-size: 0.85rem; }
+.thread li.past .t-lead strong { color: inherit; }
+.ref {
+  display: inline-flex; align-items: center; padding: 0 0.4rem 0 0.12rem; margin: 0 0.05rem; vertical-align: baseline;
+  border-radius: 999px; border: 1px solid rgba(242, 173, 76, 0.6); background: rgba(242, 173, 76, 0.12);
+  color: inherit; font: inherit; font-weight: 600; line-height: 1.45; cursor: pointer;
+}
+.ref b { width: 1.1rem; min-width: 1.1rem; height: 1.1rem; margin-right: 0.25rem; font-size: 0.66rem; }
+.ref:hover, .ref.on { background: rgba(242, 173, 76, 0.3); }
+.t-mark { margin-left: 0.35rem; font-size: 0.8rem; cursor: help; }
+.t-mark.ok { color: var(--ok); }
+.t-mark.warn { color: #e8c27a; }
+.t-more { margin-top: 0.35rem; padding-left: 0.6rem; border-left: 2px solid rgba(255, 255, 255, 0.12); }
+.t-more p { margin: 0 0 0.25rem; font-size: 0.86rem; line-height: 1.5; white-space: pre-wrap; color: #cfd8e1; }
+.t-actions { display: flex; gap: 0.35rem; margin-top: 0.3rem; flex-wrap: wrap; }
+.t-btn {
+  padding: 0.12rem 0.55rem; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.16);
+  background: transparent; color: var(--muted); font-size: 0.72rem; font-weight: 500; cursor: pointer;
+}
+.t-btn:hover { color: var(--text); border-color: rgba(255, 255, 255, 0.35); }
+.callout.edge { border-style: dashed; }

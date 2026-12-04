@@ -9,6 +9,7 @@ test hook (window.__nav). Results print as a table; the exit code is the number 
 from __future__ import annotations
 
 import json
+import re
 import math
 import os
 import sys
@@ -713,11 +714,17 @@ def t_ask(pg):
     bar.click()
     pg.keyboard.type("What is the lowest thing hanging over A2?")
     pg.keyboard.press("Enter")
-    pg.wait_for_function("() => document.querySelector('.thread .t-a small')", timeout=20000)
-    answer = pg.locator(".thread .t-a p").last.inner_text()
-    meta = pg.locator(".thread .t-a small").last.inner_text()
+    pg.wait_for_function("() => document.querySelector('.thread .t-actions')", timeout=20000)
+    li = pg.locator(".thread li").last
+    lead = li.locator(".t-lead").inner_text()
+    answer, smalls = read_answer(li)
+    meta = smalls[-1]
     assert "M144" in answer and "24′ 11″" in answer, answer
-    assert "1 highlighted" in meta, meta
+    assert len(lead) < 160, f"lead is not short: {lead}"
+    # the object it names is numbered in the text and in the model
+    assert li.locator(".ref").count() >= 1, "no numbered chip in the answer"
+    assert pg.locator(".callout").count() >= 1, "no callout in the model"
+    assert "Built-in tools" in meta, meta
     chip = pg.locator(".sel-chip").inner_text()
     assert "M144" in chip, chip
     pg.locator('.sel-chip button[aria-label="Clear selection"]').click()
@@ -761,6 +768,19 @@ def t_large(pg):
     return json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()})
 
 
+def read_answer(li):
+    """Open an answer's details; returns (lead and details as text, footer lines)."""
+    btn = li.locator(".t-btn[aria-expanded]")
+    if btn.get_attribute("aria-expanded") != "true":
+        btn.click()
+    li.locator(".t-more").wait_for(timeout=3000)
+    # the text without the callout numbers on the chips
+    text = li.evaluate("""el => [el.querySelector('.t-lead'), ...el.querySelectorAll('.t-more p')].map((p) => {
+        const c = p.cloneNode(true); c.querySelectorAll('.ref b, .t-mark').forEach((b) => b.remove()); return c.textContent.trim()
+    }).join(' ')""")
+    return text, li.locator(".t-more small").all_inner_texts()
+
+
 def ask(pg, q, timeout=20000):
     """Ask in the prompt bar; returns (answer, footer lines)."""
     if pg.locator('.ask-icon[aria-label="Show answers"]').count():
@@ -770,9 +790,8 @@ def ask(pg, q, timeout=20000):
     bar.click()
     bar.fill(q)
     pg.keyboard.press("Enter")
-    pg.wait_for_function("(n) => document.querySelectorAll('.thread li').length > n && document.querySelectorAll('.thread li')[n].querySelector('.t-a small')", arg=n, timeout=timeout)
-    li = pg.locator(".thread li").nth(n)
-    return li.locator(".t-a p").inner_text(), li.locator(".t-a small").all_inner_texts()
+    pg.wait_for_function("(n) => document.querySelectorAll('.thread li').length > n && document.querySelectorAll('.thread li')[n].querySelector('.t-actions')", arg=n, timeout=timeout)
+    return read_answer(pg.locator(".thread li").nth(n))
 
 
 @check("Measure: two clicks give a distance in feet and inches, with its horizontal and vertical parts")
@@ -884,7 +903,19 @@ def t_view(pg):
     pose(pg, *INSIDE)
     p0 = state(pg)["position"]
     answer, meta = ask(pg, "What am I looking at?")
-    assert answer.startswith("In view") and "%" in answer, answer
+    assert answer.startswith("You're looking at") and "In view" in answer and "%" in answer, answer
+    # the objects it names are numbered in the text and in the model; a chip flies to its object
+    li = pg.locator(".thread li").last
+    chips = li.locator(".t-lead .ref")
+    assert chips.count() >= 2, "no numbered chips"
+    callouts = pg.locator(".callout")
+    assert callouts.count() >= chips.count(), (callouts.count(), chips.count())
+    assert dist(p0, state(pg)["position"]) < 0.01, "the camera moved"
+    chips.nth(1).click()
+    settle(pg)
+    assert dist(p0, state(pg)["position"]) > 0.5, "the chip did not fly to its object"
+    assert "on" in (pg.locator(".callout.on").get_attribute("class") or ""), "the chip's callout is not marked"
+    pg.evaluate("(p) => window.__nav.ctl.camera.position.set(...p)", p0)
     assert dist(p0, state(pg)["position"]) < 0.01
     return answer[:120]
 

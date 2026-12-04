@@ -67,6 +67,9 @@ export type ViewerProps = {
   onApi?: (api: ViewerApi | null) => void
   /** Point tool pins (exact voxels), drawn with their names */
   pins?: { name: string; p: THREE.Vector3 }[]
+  /** numbered callouts over the objects an answer names (top centre of each), and the chip pressed */
+  callouts?: { n: number; id: string; p: THREE.Vector3; on: boolean; box: THREE.Box3 }[]
+  onCallout?: (id: string) => void
   onPoint?: (hit: RayHit) => void
   onClearPins?: () => void
   /** the model under the cursor (not while dragging), for the coordinate readout */
@@ -455,7 +458,26 @@ function World(props: WorldProps) {
       const r = gl.domElement.getBoundingClientRect()
       const host = lab.getBoundingClientRect()
       lab.querySelectorAll<HTMLElement>('[data-mx]').forEach((el) => {
-        const v = new THREE.Vector3(Number(el.dataset.mx), Number(el.dataset.my), Number(el.dataset.mz)).project(camera)
+        let v = new THREE.Vector3(Number(el.dataset.mx), Number(el.dataset.my), Number(el.dataset.mz)).project(camera)
+        // a callout whose usual spot (above the object) is out of view moves to the part of the object in view:
+        // of the box points nearest the line of sight at a few distances, the one nearest the middle of the screen,
+        // kept clear of the toolbars at the edges
+        const off = (u: THREE.Vector3) => u.z > 1 || Math.abs(u.x) > 0.8 || Math.abs(u.y) > 0.8
+        if (el.dataset.box && off(v)) {
+          const b = el.dataset.box.split(',').map(Number)
+          const box = new THREE.Box3(new THREE.Vector3(b[0], b[1], b[2]), new THREE.Vector3(b[3], b[4], b[5]))
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion)
+          let best: THREE.Vector3 | null = null, score = Infinity
+          for (const d of [1, 2, 4, 8, 16, 32, 64]) {
+            const u = box.clampPoint(camera.position.clone().addScaledVector(fwd, d), new THREE.Vector3()).project(camera)
+            const sc = Math.max(Math.abs(u.x), Math.abs(u.y))
+            if (u.z < 1 && sc < score) { best = u; score = sc }
+          }
+          if (best) {
+            v = best.set(Math.max(-0.8, Math.min(0.8, best.x)), Math.max(-0.75, Math.min(0.75, best.y)), best.z)
+            el.classList.add('edge')
+          }
+        } else el.classList.remove('edge')
         el.style.display = v.z > 1 || Math.abs(v.x) > 1.1 || Math.abs(v.y) > 1.1 ? 'none' : 'block'
         el.style.transform = `translate(${r.left - host.left + ((v.x + 1) / 2) * r.width}px, ${r.top - host.top + ((1 - v.y) / 2) * r.height}px) translate(-50%, -50%)`
       })
@@ -496,6 +518,8 @@ function World(props: WorldProps) {
   return null
 }
 
+const CALLOUT_RISE = 0.9
+
 let disc: THREE.Texture | null = null
 /** a round sprite with a dark rim, shared by every overlay dot (material.dispose() leaves it alone) */
 function discTexture(): THREE.Texture {
@@ -512,9 +536,10 @@ function discTexture(): THREE.Texture {
 }
 
 /** Measurements, the what-if layout box, the guided route and the section box outline. */
-function WorkOverlay({ measures, pending, layoutBox, route, crop, pins }: {
+function WorkOverlay({ measures, pending, layoutBox, route, crop, pins, callouts }: {
   measures: Measure[]; pending: THREE.Vector3 | null; layoutBox?: { box: THREE.Box3; ok: boolean } | null
   route?: THREE.Vector3[] | null; crop?: THREE.Box3 | null; pins?: { name: string; p: THREE.Vector3 }[]
+  callouts?: { n: number; p: THREE.Vector3; on: boolean }[]
 }) {
   const { scene, invalidate } = useThree()
   useEffect(() => {
@@ -559,6 +584,8 @@ function WorkOverlay({ measures, pending, layoutBox, route, crop, pins }: {
     if (crop) g.add(new THREE.Box3Helper(crop, 0xb9c7d6))
     // pins: a dot and a short stem, so the exact point reads against the voxels
     for (const pin of pins ?? []) g.add(dot(pin.p, 0xff7ad9, 0.06), line([pin.p, pin.p.clone().add(new THREE.Vector3(0, 0.6, 0))], 0xff7ad9))
+    // answer callouts: a leader from the top of the object up to its numbered badge
+    for (const c of callouts ?? []) g.add(dot(c.p, 0xf2ad4c, c.on ? 0.08 : 0.055), line([c.p, c.p.clone().add(new THREE.Vector3(0, CALLOUT_RISE, 0))], 0xf2ad4c))
     g.traverse((o) => { o.renderOrder = 6; const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m) { m.depthTest = false; m.transparent = true } })
     scene.add(g)
     invalidate()
@@ -566,7 +593,7 @@ function WorkOverlay({ measures, pending, layoutBox, route, crop, pins }: {
       scene.remove(g)
       g.traverse((o) => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose() })
     }
-  }, [measures, pending, layoutBox, route, crop, pins, scene, invalidate])
+  }, [measures, pending, layoutBox, route, crop, pins, callouts, scene, invalidate])
   return null
 }
 
@@ -685,7 +712,7 @@ export function SceneViewer(props: ViewerProps) {
       >
         <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
-        <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} />
+        <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} callouts={props.callouts} />
       </Canvas>
       {empty ? null : (
         <>
@@ -698,6 +725,13 @@ export function SceneViewer(props: ViewerProps) {
               measure={{ count: measures.length, pending: !!pending, onClear: () => { setMeasures([]); pendingRef.current = null; setPending(null) } }} />
           ) : null}
           <div className="measure-labels" ref={labels}>
+            {(props.callouts ?? []).map((c) => (
+              <button key={c.id} type="button" className={`callout${c.on ? ' on' : ''}`} data-mx={c.p.x} data-my={c.p.y + CALLOUT_RISE} data-mz={c.p.z}
+                data-box={[...c.box.min.toArray(), ...c.box.max.toArray()].map((x) => x.toFixed(3)).join(',')}
+                title={`${c.id}: fly to it`} onClick={() => props.onCallout?.(c.id)}>
+                <b>{c.n}</b><span>{c.id}</span>
+              </button>
+            ))}
             {(props.pins ?? []).map((pin) => (
               <div key={pin.name} className="measure-label pin-label" data-mx={pin.p.x} data-my={pin.p.y + 0.7} data-mz={pin.p.z}><strong>{pin.name}</strong></div>
             ))}

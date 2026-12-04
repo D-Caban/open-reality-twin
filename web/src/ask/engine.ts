@@ -38,6 +38,10 @@ export type Answer = {
   check?: Check
   /** keep the camera where it is (answers about the current view, routes) */
   stay?: boolean
+  /** the one-sentence answer, when the text's first sentence is not it */
+  lead?: string
+  /** objects to point at in the model, in order (default: the ids the text names) */
+  focus?: string[]
 }
 
 /** A tool that runs in the page (needs the viewer): Claude calls it like the geometry tools. */
@@ -66,6 +70,10 @@ type Sample = SampleFn | null
 const PAGE_PROMPT = `
 
 The page also shows the model in 3-D. Its own tools: whats_in_view (what the user's current view shows: objects with screen position, share of the view and distance, the camera position and heading), route_to (draw a walkable route on the floor to an object and report its length), check_fit (place a box of width x depth x height feet on the floor and check it against the scan: clashing objects and headroom; without x/y it uses the first open floor area that fits). When the user says this, here, in front of me or what am I looking at, ground the answer in the current view below (and the picture of it, when there is one) and call whats_in_view if the view may have changed. Give figures exactly as the tools report them: every figure in your answer is checked against the tool results.`
+
+const SHORT_PROMPT = `
+
+Answer format: the first line is the direct answer in one plain sentence of at most 25 words (yes/no first when the question is yes/no). Then, only if it helps, up to three short lines of supporting detail. Name each object by its id (R2, C14, M7) the first time it matters: the page numbers those ids and points at them in the 3-D model, so do not describe where they are on screen.`
 
 /** "what am I looking at", "take me to R2", "will a 10 x 8 x 12 box fit": questions only the page can answer. */
 export function pageIntent(q: string): 'view' | 'route' | 'fit' | null {
@@ -133,7 +141,7 @@ export class SceneBrain {
       ]
       const ctx = opts.context?.() ?? ''
       const intent = pageIntent(q)
-      const turns = [{ role: 'user', content: this.vm.PROMPT() + (opts.pageTools?.length ? PAGE_PROMPT : '') + (ctx ? `\n\n${ctx}` : '') }, ...history.slice(-6), { role: 'user', content: q }]
+      const turns = [{ role: 'user', content: this.vm.PROMPT() + (opts.pageTools?.length ? PAGE_PROMPT : '') + SHORT_PROMPT + (ctx ? `\n\n${ctx}` : '') }, ...history.slice(-6), { role: 'user', content: q }]
       // the picture of the view, for questions about it (Pts3D-LLM: image + 3-D grounding)
       let images: Blob[] | undefined
       if (opts.image) {

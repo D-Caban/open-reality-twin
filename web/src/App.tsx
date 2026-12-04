@@ -4,6 +4,7 @@ import { SceneViewer, SCENE_BASE, type Pick, type ViewerApi } from './components
 import { SceneBrain, pageIntent, type Answer, type Mark, type PageTool } from './ask/engine'
 import { searchScene, type Hit } from './ask/search'
 import { checkLine } from './ask/verify'
+import { brief, refsIn, segments } from './ask/brief'
 import type { RayHit } from './nav/SpatialIndex'
 import { checkFit, findRoute, viewObjects, whereOnScreen, WALKER, WHEELCHAIR } from './spatial/analysis'
 import { MATERIALS, physicalOf, toMJCF, type Attrs } from './spatial/physics'
@@ -57,6 +58,7 @@ const nice = (c: string) => c.replace(/_/g, ' ')
 const r1 = (v: number) => Math.round(v * 10) / 10
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const fmtDur = (s: number) => (s < 60 ? `${s} s` : `${Math.round(s / 60)} min`)
+const listOf = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`)
 
 /** the same scene graph with some objects' classes corrected (unchanged object when nothing changes) */
 function relabelDoc<T>(doc: T, map: Record<string, string>): T {
@@ -110,7 +112,11 @@ export default function App() {
   const [question, setQuestion] = useState('')
   const [asking, setAsking] = useState(false)
   /** the conversation in the prompt bar: q, the answer (null while it is written), live text, tools used */
-  const [thread, setThread] = useState<{ q: string; a: Answer | null; live: string; tools: string[] }[]>([])
+  const [thread, setThread] = useState<{ q: string; a: Answer | null; live: string; tools: string[]; focus?: string[] }[]>([])
+  // the objects the latest answer points at, numbered in the model; which answer shows its details
+  const [callouts, setCallouts] = useState<string[]>([])
+  const [calloutOn, setCalloutOn] = useState<string | null>(null)
+  const [moreOpen, setMoreOpen] = useState<number | null>(null)
   const [threadOpen, setThreadOpen] = useState(true)
   const [askFocus, setAskFocus] = useState(false)
   const [hitIndex, setHitIndex] = useState(-1)
@@ -417,7 +423,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     const text = !objs.length
       ? `Only the building shell is in view${shell ? ` (${shell.share_pct}% of the picture)` : ''}.`
       : `In view, largest first: ${top.map((v) => `${v.object} (${v.where}, ${v.share_pct}% of the view, ${ftIn(v.distance_ft * M_PER_FT)} away)`).join('; ')}${objs.length > top.length ? `; and ${objs.length - top.length} smaller objects` : ''}.${shell ? ` The building shell fills ${shell.share_pct}%.` : ''}`
-    return { text, mode: 'rules', tools: ['whats_in_view'], ids, marks: [], stay: true }
+    const lead = !objs.length ? text : `You're looking at ${ids.length ? listOf(ids.slice(0, 4)) : top[0].object}${objs.length > 4 ? ` and ${objs.length - Math.min(4, ids.length || 1)} more` : ''}.`
+    return { text: lead === text ? text : `${lead}\n${text}`, lead, mode: 'rules', tools: ['whats_in_view'], ids, focus: ids, marks: [], stay: true }
   }, [viewReport, sceneIndex])
 
   const routeReport = useCallback((target: string, chair: boolean) => {
@@ -474,9 +481,10 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     const r = routeReport(target, chair)
     if ('error' in r) return { text: `${r.error}.`, mode: 'rules', tools: ['route_to'], ids: [], marks: [], stay: true }
     const id = r.target.split(' ')[0]
+    const lead = `${r.wheelchair ? 'Wheelchair route' : 'Route'} to ${r.target}: ${ftIn(r.length_ft * M_PER_FT)}, about ${fmtDur(r.walk_time_s)}.`
     return {
-      text: `${r.wheelchair ? 'Wheelchair route' : 'Route'} to ${r.target}: ${ftIn(r.length_ft * M_PER_FT)}, about ${fmtDur(r.walk_time_s)} ${r.wheelchair ? 'at wheelchair pace' : 'on foot'}${r.turns ? `, ${r.turns} turn${r.turns === 1 ? '' : 's'}` : ''}. Press Walk it to follow it in first person.`,
-      mode: 'rules', tools: ['route_to'], ids: sceneIndex.has(id) ? [id] : [], marks: [], stay: true,
+      text: `${lead}\nIt is drawn on the floor${r.turns ? ` with ${r.turns} turn${r.turns === 1 ? '' : 's'}` : ''}. Press Walk it to follow it in first person.`,
+      lead, mode: 'rules', tools: ['route_to'], ids: sceneIndex.has(id) ? [id] : [], focus: sceneIndex.has(id) ? [id] : [], marks: [], stay: true,
     }
   }, [routeReport, wheelchair, sceneIndex])
 
@@ -546,11 +554,15 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     const cf = toFt(r.centre)
     const size = `${feet(r.dims.w * M_PER_FT)} × ${feet(r.dims.d * M_PER_FT)} × ${feet(r.dims.h * M_PER_FT)}`
     const head = r.headroom === null ? 'nothing above it in the scan' : `${ftIn(r.headroom)} of headroom above it${r.overhead ? ` (to ${r.overhead})` : ''}`
+    const clashIds = r.clashes.map((x) => x.label.split(' ')[0]).filter((x) => sceneIndex.has(x))
+    const lead = r.ok
+      ? `Yes, a ${size} box fits ${centre ? 'there' : `at x ${r1(cf.x)} ft, y ${r1(cf.y)} ft`}.`
+      : `No, it would hit ${r.clashes.slice(0, 3).map((x) => x.label.split(' ')[0]).join(', ')}${r.clashes.length > 3 ? ` and ${r.clashes.length - 3} more` : ''}.`
     const text = r.ok
       ? `A ${size} box fits ${centre ? 'there' : 'on open floor'} at x ${r1(cf.x)} ft, y ${r1(cf.y)} ft: nothing in the scan is in the way, with ${head}. It is shown green; open Layout check to move or turn it.`
       : `A ${size} box ${centre ? 'there' : 'at'} x ${r1(cf.x)} ft, y ${r1(cf.y)} ft would clash with ${r.clashes.slice(0, 5).map((x) => x.label).join(', ')}${r.clashes.length > 5 ? ` and ${r.clashes.length - 5} more` : ''}. It is shown red; ${head}.`
-    return { text, mode: 'rules', tools: centre ? ['check_fit'] : ['find_free_floor', 'check_fit'], ids: [], marks: [], stay: true }
-  }, [dims.h, runFit, toFt])
+    return { text: `${lead}\n${text}`, lead, mode: 'rules', tools: centre ? ['check_fit'] : ['find_free_floor', 'check_fit'], ids: clashIds.slice(0, 8), focus: clashIds.slice(0, 8), marks: [], stay: true }
+  }, [dims.h, runFit, toFt, sceneIndex])
 
   /** Bambu-style exact point query: the voxel at (x, y, z) ft, the floor below, the clearance above, what is near. */
   const pointInfo = useCallback((x: number, y: number, z: number) => {
@@ -621,7 +633,9 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     const text = `${name}: ${r.occupied ? `inside ${r.at.join(', ')}` : 'open space'}.${cell}${r.floor_below_ft !== null ? ` ${ftIn(r.floor_below_ft * M_PER_FT)} above the surface below it.` : ''}${r.clear_above_ft !== null ? ` ${ftIn(r.clear_above_ft * M_PER_FT)} clear above it, to ${r.above}.` : ' Nothing above it.'}${r.within_5_ft.length ? ` Within 5 ft: ${r.within_5_ft.join(', ')}.` : ''}`
     if (!pin) addPin(fromFt(ft.x, ft.y, ft.z), ft)
     const ids = r.within_5_ft.map((l) => l.split(' ')[0]).filter((id) => sceneIndex.has(id)).slice(0, 4)
-    return { text, mode: 'rules', tools: ['point_info'], ids, marks: [], stay: true }
+    const lead = `${pin ? pin.name : 'That point'} is ${r.occupied ? `inside ${r.at[0]}` : 'open space'}${r.clear_above_ft !== null ? `, ${ftIn(r.clear_above_ft * M_PER_FT)} clear above` : ''}.`
+    const atIds = r.at.map((l) => l.split(' ')[0]).filter((id) => sceneIndex.has(id))
+    return { text: `${lead}\n${text}`, lead, mode: 'rules', tools: ['point_info'], ids, focus: [...new Set([...atIds, ...ids])], marks: [], stay: true }
   }, [pins, pointInfo, addPin, fromFt, sceneIndex])
 
   // Claude's page tools call the latest versions of these
@@ -669,6 +683,31 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     askInputRef.current?.blur()
   }, [unionOf])
 
+  // numbered callouts over the objects an answer names; a chip in the answer flies to its object
+  const calloutsDrawn = useMemo(() => (threadOpen ? callouts : []).flatMap((id, n) => {
+    const k = sceneIndex.get(id)
+    const b = k === undefined ? null : sceneBoxes[k]
+    if (!b || b.isEmpty()) return []
+    const c = b.getCenter(new THREE.Vector3())
+    return [{ n: n + 1, id, p: new THREE.Vector3(c.x, b.max.y, c.z), on: calloutOn === id, box: b }]
+  }), [threadOpen, callouts, calloutOn, sceneIndex, sceneBoxes])
+  const focusRef = useCallback((id: string) => {
+    const k = sceneIndex.get(id)
+    if (k === undefined || !sceneBoxes[k]) return
+    setCalloutOn(id)
+    setFlyTo((f) => ({ box: sceneBoxes[k].clone().expandByScalar(1.2), n: (f?.n ?? 0) + 1 }))
+  }, [sceneIndex, sceneBoxes])
+  const showFocus = useCallback((ids: string[]) => {
+    const idx = ids.map((id) => sceneIndex.get(id)).filter((k): k is number => k !== undefined)
+    if (!idx.length) return
+    setCallouts(ids)
+    setCalloutOn(null)
+    setThreadOpen(true)
+    setSelected(null)
+    setSelectedScene(idx)
+    setFlyTo((f) => ({ box: unionOf(idx).clone().expandByScalar(1), n: (f?.n ?? 0) + 1 }))
+  }, [sceneIndex, unionOf])
+
   const ask = useCallback(
     async (q: string) => {
       const text = q.trim()
@@ -677,6 +716,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setThreadOpen(true)
       setQuestion('')
       setThread((t) => [...t, { q: text, a: null, live: '', tools: [] }])
+      setCallouts([])
       const history = thread.slice(-3).filter((t) => t.a).flatMap((t) => [
         { role: 'user' as const, content: t.q },
         { role: 'assistant' as const, content: t.a!.text },
@@ -707,12 +747,19 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           const r = await askScene(jobId!, text, history)
           a = { text: r.answer, mode: 'server', tools: r.tools, ids: [...r.highlight.object_ids, ...r.highlight.part_ids], marks: [], server: r.highlight }
         }
-        patch((x) => ({ ...x, a }))
+        // the objects to point at: the answer's own list, else the ids it names, else a short list of what the tools touched
+        const named = refsIn(a.text, (id) => sceneIndex.has(id))
+        const shown = a.ids.filter((id) => sceneIndex.has(id))
+        const focus = (a.focus?.length ? a.focus : named.length ? named : shown.length <= 9 ? shown : []).filter((id) => sceneIndex.has(id)).slice(0, 9)
+        patch((x) => ({ ...x, a, focus }))
+        setMoreOpen(null)
+        setCallouts(focus)
+        setCalloutOn(null)
         setHighlight(a.server ?? null)
         setPageMarks(a.marks)
-        let idx = a.ids.map((id) => sceneIndex.get(id)).filter((k): k is number => k !== undefined)
+        let idx = [...new Set([...a.ids, ...focus])].map((id) => sceneIndex.get(id)).filter((k): k is number => k !== undefined)
         // an answer about the view: highlight the objects Claude names, without moving the camera
-        if (a.mode === 'claude' && a.stay && !idx.length) idx = [...new Set([...a.text.matchAll(/\b[A-Z]{1,3}\d{1,4}\b/g)].map((m) => sceneIndex.get(m[0])).filter((k): k is number => k !== undefined))]
+        if (a.mode === 'claude' && a.stay && !idx.length) idx = named.map((id) => sceneIndex.get(id)!)
         if (!(a.stay && !idx.length)) { setSelected(null); setSelectedScene(idx) }
         if (idx.length && !a.stay) setFlyTo((f) => ({ box: unionOf(idx), n: (f?.n ?? 0) + 1 }))
       } catch (err) {
@@ -1062,6 +1109,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         onPlace={placing ? onPlace : null}
         onApi={onApi}
         pins={pinsDrawn}
+        callouts={calloutsDrawn}
+        onCallout={focusRef}
         onPoint={onPoint}
         onClearPins={() => setPins([])}
         onHover={onHover}
@@ -1410,26 +1459,49 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       <div className={`askdock${askFocus ? ' focused' : ''}`}>
         {thread.length && threadOpen ? (
           <ol className="glass thread" aria-live="polite" ref={(el) => { if (el) el.scrollTop = el.scrollHeight }}>
-            {thread.map((t, k) => (
-              <li key={k}>
-                <p className="t-q">{t.q}</p>
-                <div className="t-a">
-                  {t.a ? <p>{t.a.text}</p> : <p className="t-live">{t.live || (t.tools.length ? `Measuring… ${t.tools[t.tools.length - 1].replace(/_/g, ' ')}` : 'Thinking…')}</p>}
-                  {t.a ? (
-                    <small>
-                      {t.a.mode === 'claude' ? 'Claude' : t.a.mode === 'server' ? 'seg3d server' : 'Built-in tools'}
-                      {t.a.tools.length ? ` · plan: ${[...new Set(t.a.tools)].join(' → ').replace(/_/g, ' ')}` : ''}
-                      {t.a.ids.length ? ` · ${t.a.ids.length} highlighted` : ''}
-                      {t.a.note ? ` · ${t.a.note}` : ''}
-                    </small>
-                  ) : null}
-                  {(() => {
-                    const c = t.a ? checkLine(t.a.check) : null
-                    return c ? <small className={`t-check ${c.ok ? 'ok' : 'warn'}`}>{c.ok ? '✓ ' : '⚠ '}{c.text}</small> : null
-                  })()}
-                </div>
-              </li>
-            ))}
+            {thread.map((t, k) => {
+              const a = t.a
+              if (!a) return (
+                <li key={k}>
+                  <p className="t-q">{t.q}</p>
+                  <div className="t-a"><p className="t-live">{t.live ? brief(t.live).lead : t.tools.length ? `Measuring… ${t.tools[t.tools.length - 1].replace(/_/g, ' ')}` : 'Thinking…'}</p></div>
+                </li>
+              )
+              const { lead, more } = brief(a.text, a.lead)
+              const focus = t.focus ?? []
+              const nums = new Map(focus.map((id, n) => [id, n + 1]))
+              const latest = k === thread.length - 1
+              const c = checkLine(a.check)
+              const open = moreOpen === k
+              const rich = (txt: string) => segments(txt, latest ? nums : new Map()).map((g, j) =>
+                g.t === 'ref' ? (
+                  <button key={j} type="button" className={`ref${calloutOn === g.s ? ' on' : ''}`} title={`Show ${g.s} in the model`} onClick={() => focusRef(g.s)}><b>{g.n}</b>{g.s}</button>
+                ) : g.t === 'fig' ? <strong key={j}>{g.s}</strong> : <span key={j}>{g.s}</span>)
+              const meta = `${a.mode === 'claude' ? 'Claude' : a.mode === 'server' ? 'seg3d server' : 'Built-in tools'}${a.tools.length ? ` · ${[...new Set(a.tools)].join(' → ').replace(/_/g, ' ')}` : ''}${a.note ? ` · ${a.note}` : ''}`
+              return (
+                <li key={k} className={latest ? 'latest' : 'past'}>
+                  <p className="t-q">{t.q}</p>
+                  <div className="t-a">
+                    <p className="t-lead">
+                      {rich(lead)}
+                      {c ? <span className={`t-mark ${c.ok ? 'ok' : 'warn'}`} title={c.text} aria-label={c.text}>{c.ok ? '✓' : '⚠'}</span> : null}
+                    </p>
+                    {open ? (
+                      <div className="t-more">
+                        {more ? <p>{rich(more)}</p> : null}
+                        {c ? <small className={`t-check ${c.ok ? 'ok' : 'warn'}`}>{c.ok ? '✓ ' : '⚠ '}{c.text}</small> : null}
+                        <small>{meta}</small>
+                      </div>
+                    ) : null}
+                    <div className="t-actions">
+                      {focus.length && !latest ? <button type="button" className="t-btn" onClick={() => showFocus(focus)}>Show in model</button> : null}
+                      {focus.length > 1 && latest ? <button type="button" className="t-btn" onClick={() => showFocus(focus)}>Frame all {focus.length}</button> : null}
+                      <button type="button" className="t-btn" aria-expanded={open} onClick={() => setMoreOpen(open ? null : k)}>{open ? 'Less' : more ? 'More' : 'How'}</button>
+                    </div>
+                  </div>
+                </li>
+              )
+            })}
           </ol>
         ) : null}
 
