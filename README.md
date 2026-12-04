@@ -30,7 +30,7 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 | Part | Tech |
 |---|---|
 | Web | Vite, React, TypeScript, Three.js / R3F / drei |
-| API | FastAPI + [seg3d](https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN) (Open3D) |
+| API | FastAPI (`api/app`) + the **seg3d** engine in this repo (`api/seg3d`: Open3D RANSAC + graph / DBSCAN, MEP, VoxelMind scene graph) |
 | License | MIT |
 
 ## Formats
@@ -58,23 +58,30 @@ voxel model, Q&A and the 3-D viewer run as one app. The two steps below run them
 ### 1. Segmentation API
 
 ```bash
-# Optional: reuse a local seg3d checkout
-export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"   # Linux Open3D / libusb
+export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"   # Linux Open3D / libusb, if needed
 
 cd api
-python3.11 -m venv .venv   # 3.10–3.12 recommended (Open3D wheels)
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e "../../Segmentation_Multi-Order-RANSAC-DBSCAN[all]"   # seg3d + Open3D, OpenUSD, NetworkX, laspy, pye57 ...
-# or: pip install "seg3d[all] @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git@mep-segmentation"
+pip install -e ".[all]"        # API + seg3d engine + Open3D, OpenUSD, NetworkX, laspy/lazrs, pye57, rdflib, Claude SDK
+pip install -r requirements-spatial.txt   # optional: splat / voxel, SHACL, Brick, IFC, MCP tooling
 export ANTHROPIC_API_KEY=...   # optional: Claude answers questions (else offline rules)
 
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8787
+pytest                         # engine (tests/engine) + API tests
 ```
+
+The segmentation engine lives in `api/seg3d` (its own docs: [api/seg3d/README.md](api/seg3d/README.md)) and installs
+with the API; the same install gives the `seg3d` command line (`seg3d selectables | scene | ask | deliver | mcp |
+convert | voxelize`).
 
 Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentation is ready, `"voxelmind": true` means Q&A is ready.
 
-- **Deliverables:** floor plan as SVG or DXF (layered, for CAD) and an HTML audit report, one click from the Ask panel (`GET /jobs/{id}/deliverables/floorplan.svg | floorplan.dxf | report.html`).
+- **Deliverables** (Scan & files panel), all in feet and inches: floor plan as SVG or DXF (layered, units feet), an
+  HTML audit report, the OpenUSD stage (`scene.usda`, Omniverse / Isaac), the scene graph (`scene.graphml`) and every
+  object as its own PLY in the scan's coordinates (`objects.zip`; one object from the Selection panel).
+  `GET /jobs/{id}/deliverables` lists them; `GET /jobs/{id}/deliverables/{floorplan.svg | floorplan.dxf | report.html |
+  scene.usda | scene.graphml | objects.zip}`; one object: `GET /jobs/{id}/files/objects/{ID}.ply`.
 
 API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.json` (voxel model) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
 `POST /jobs/from-scene {"scene": {...}}` starts a job from an existing metric scene graph (the sample warehouse uses it, so Q&A and deliverables work without uploading a scan).

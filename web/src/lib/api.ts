@@ -142,8 +142,23 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   return res.json()
 }
 
-export function deliverableUrl(jobId: string, name: 'floorplan.svg' | 'floorplan.dxf' | 'report.html'): string {
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip'
+
+export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
+}
+
+/** What a job can hand over: documents (feet) and every scene-graph object as a PLY in the scan's own coordinates. */
+export type Deliverables = {
+  documents: DocumentName[]
+  objects: Record<string, { file: string; points: number; class: string }>
+  units: string
+}
+
+export async function listDeliverables(jobId: string): Promise<Deliverables> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/deliverables`)
+  if (!res.ok) throw new Error(await res.text())
+  return res.json()
 }
 
 export function objectDownloadUrl(jobId: string, relPath: string): string {

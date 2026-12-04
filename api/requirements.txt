@@ -1,20 +1,5 @@
-fastapi>=0.115
-uvicorn[standard]>=0.32
-python-multipart>=0.0.12
-numpy>=1.24
-plyfile>=1.0
-scipy>=1.10
-# seg3d with every extra (Open3D, OpenUSD, NetworkX, trimesh, laspy/lazrs, pye57, anthropic ...):
-#   pip install "seg3d[all] @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git@mep-segmentation"
-# or from a sibling clone:
-#   pip install -e "../../Segmentation_Multi-Order-RANSAC-DBSCAN[all]"
-# (after PR #4 merges, drop "@mep-segmentation"). Open3D on Linux may need:
-#   export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"
-# knowledge graph (app/knowledge). Each engine below replaces a built-in fallback automatically when installed;
-# all four paths are covered by tests/test_knowledge.py (tested with the versions in brackets, Python 3.13).
-networkx>=3.2
-rdflib>=7.0          # [7.6.0] SPARQL 1.1 on the server (POST /jobs/{id}/sparql) and `python -m app.knowledge sparql`
-owlrl>=7.0           # [7.6.2] full OWL 2 RL closure: `build --owlrl`, or ORT_OWLRL=1 for the API
-clipspy>=1.0         # [1.0.6] the CLIPS 6.4 engine for rules.clp (PyCLIPS is Python 2 only)
-psycopg[binary]>=3.2 # [3.3.9] PostgreSQL driver for `build --postgres DSN` (else the psql client; ORT_PG_DRIVER=psql forces it)
-# spatial reasoning, splat / voxel and BIM tooling, installed and smoke-tested: requirements-spatial.txt
+# Everything (engine + API + knowledge graph + format readers + OpenUSD + Claude SDK), from this folder:
+#   pip install -e ".[all]"
+# This file does the same for tools that only read requirements files.
+-e .[all]
+# spatial reasoning, splat / voxel and BIM tooling (optional, installed and smoke-tested): requirements-spatial.txt

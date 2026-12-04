@@ -22,11 +22,14 @@ import {
   fetchKnowledge,
   health,
   importScene,
+  listDeliverables,
   objectDownloadUrl,
   segmentJob,
   uploadPly,
   UPLOAD_ACCEPT,
   type AskResult,
+  type Deliverables,
+  type DocumentName,
   type SegObject,
   type SegmentResult,
 } from './lib/api'
@@ -100,6 +103,16 @@ const BASE = import.meta.env.BASE_URL
 const SAMPLE = `${BASE}samples/warehouse`
 
 const boxOf = (o: SegObject) => new THREE.Box3(new THREE.Vector3(...o.aabb.min), new THREE.Vector3(...o.aabb.max))
+
+/** Hand-over files the API makes (feet and inches; DXF in feet). */
+const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean }> = {
+  'floorplan.svg': { label: 'Floor plan (SVG)', title: 'Opens in the browser; scale bar in feet', open: true },
+  'floorplan.dxf': { label: 'DXF', title: 'Layered floor plan for CAD, units feet' },
+  'report.html': { label: 'Audit report', title: 'Accessibility, spaces, racks, aisles, doors and walls in feet and inches', open: true },
+  'scene.usda': { label: 'OpenUSD', title: 'Omniverse / Isaac stage: one prim per object and MEP element' },
+  'scene.graphml': { label: 'Scene graph', title: 'GraphML for Gephi, yEd or NetworkX' },
+  'objects.zip': { label: 'All objects (PLY, ZIP)', title: "Every object's own scan points, in the scan's coordinates" },
+}
 
 export default function App() {
   const [mode, setMode] = useState<Mode>('landing')
@@ -1194,6 +1207,15 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const one = selectedScene.length === 1 && sceneDoc ? sceneDoc.objects[selectedScene[0]] : null
   const env = sceneDoc?.envelope as { floor_z?: number; clear_height?: number; floor_area?: number; footprint?: number[] } | undefined
   const sceneReady = Boolean(sceneDoc || result?.scene)
+  // documents + per-object PLYs the API can hand over for this job
+  const [delivs, setDelivs] = useState<Deliverables | null>(null)
+  useEffect(() => {
+    setDelivs(null)
+    if (!jobId || !apiOk || !sceneReady) return
+    let live = true
+    listDeliverables(jobId).then((d) => { if (live) setDelivs(d) }).catch(() => { if (live) setDelivs(null) })
+    return () => { live = false }
+  }, [jobId, apiOk, sceneReady, result])
   const hasModel = Boolean(cloud || voxels)
 
   const KEYS: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string }[] = [
@@ -1357,9 +1379,15 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               {jobId && apiOk && sceneReady ? (
                 <div className="deliverables">
                   <span>Deliverables</span>
-                  <a href={deliverableUrl(jobId, 'floorplan.svg')} target="_blank" rel="noreferrer">Floor plan (SVG)</a>
-                  <a href={deliverableUrl(jobId, 'floorplan.dxf')} download>DXF</a>
-                  <a href={deliverableUrl(jobId, 'report.html')} target="_blank" rel="noreferrer">Audit report</a>
+                  {(delivs?.documents ?? (['floorplan.svg', 'floorplan.dxf', 'report.html'] as DocumentName[])).map((name) => {
+                    const doc = DOCS[name]
+                    return (
+                      <a key={name} href={deliverableUrl(jobId, name)} title={doc.title}
+                        {...(doc.open ? { target: '_blank', rel: 'noreferrer' } : { download: true })}>
+                        {name === 'objects.zip' && delivs ? `All ${Object.keys(delivs.objects).length} objects (PLY, ZIP)` : doc.label}
+                      </a>
+                    )
+                  })}
                 </div>
               ) : null}
             </>
@@ -1492,6 +1520,10 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                 {typeof one.mep?.length_m === 'number' ? <div><dt>Run length</dt><dd>{feet(one.mep.length_m)}</dd></div> : null}
                 {typeof one.confidence === 'number' ? <div><dt>Confidence</dt><dd>{Math.round(one.confidence * 100)}%{corrections[one.id] ? ` · was ${nice(corrections[one.id].from)}` : confirmed.includes(one.id) ? ' · reviewed' : ''}</dd></div> : null}
                 {(() => { const ph = physicalOf(one, sceneUnit, attrs[one.id]); return <div><dt>Mass (est.)</dt><dd>{Math.round(ph.mass * 2.20462).toLocaleString()} lb · friction {ph.friction}</dd></div> })()}
+                {jobId && delivs?.objects[one.id] ? (
+                  <div><dt>Export</dt><dd><a href={objectDownloadUrl(jobId, delivs.objects[one.id].file)} download={`${one.id}.ply`}
+                    title="This object's own scan points, in the scan's coordinates">Object PLY</a> · {delivs.objects[one.id].points.toLocaleString()} pts</dd></div>
+                ) : null}
               </dl>
             ) : selected ? (
               <dl className="facts">

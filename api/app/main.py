@@ -279,6 +279,14 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
                     _write_knowledge(job)
                 except Exception as exc:  # noqa: BLE001 — Q&A still works on the scene graph without it
                     (job / "knowledge.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+                _write_meta(job, stage="exporting objects")
+                try:  # every scene-graph object as its own PLY (after the knowledge step, which adds loads)
+                    from seg3d.scene.extras import write_object_plys
+
+                    final = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+                    write_object_plys(full.points, full.colors, lab, final, job)
+                except Exception as exc:  # noqa: BLE001 — the rest of the job is still useful
+                    (job / "objects.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
             except Exception as exc:  # noqa: BLE001 — segmentation is still useful without Q&A
                 scene_error = f"Scene graph failed: {exc}"
 
@@ -393,9 +401,10 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
     meta = _read_meta(job)
     if meta.get("status") == "running":
         return meta
-    for stale in ("result.json", "scene.json", "error.log"):
+    for stale in ("result.json", "scene.json", "error.log", "objects.json", "objects.zip", "objects.error.log"):
         (job / stale).unlink(missing_ok=True)
     shutil.rmtree(job / "deliverables", ignore_errors=True)
+    shutil.rmtree(job / "objects", ignore_errors=True)
     _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
     thread = threading.Thread(target=_segment_worker, args=(job, body), daemon=True)
     thread.start()
@@ -556,20 +565,50 @@ def ask_job(job_id: str, req: AskRequest) -> dict[str, Any]:
     return res
 
 
-DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html"}
+DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
+                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip"}
+
+
+@app.get("/jobs/{job_id}/deliverables")
+def list_deliverables(job_id: str) -> dict[str, Any]:
+    """What this job can hand over: documents (made on first request) and per-object PLYs (made by the job)."""
+    job = _job_dir(job_id)
+    if not (job / "scene.json").exists():
+        raise HTTPException(409, "No scene graph yet: run segmentation first")
+    objects = {}
+    if (job / "objects.json").exists():
+        objects = json.loads((job / "objects.json").read_text(encoding="utf-8"))
+    docs = ["floorplan.svg", "floorplan.dxf", "report.html"]
+    try:
+        import pxr  # noqa: F401
+        docs.append("scene.usda")
+    except ImportError:
+        pass
+    docs.append("scene.graphml")
+    if (job / "objects.zip").exists():
+        docs.append("objects.zip")
+    return {"documents": docs, "objects": objects, "units": "ft"}
 
 
 @app.get("/jobs/{job_id}/deliverables/{name}")
 def get_deliverable(job_id: str, name: str) -> FileResponse:
-    """Floor plan (SVG / DXF) or audit report (HTML), generated from the scene graph on first request."""
+    """Floor plan (SVG / DXF, feet), audit report (HTML, feet and inches), OpenUSD stage, GraphML scene graph,
+    or every object as a PLY (ZIP). Documents are generated from the scene graph on first request."""
     if name not in DELIVERABLES:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
     job = _job_dir(job_id)
+    if name == "objects.zip":
+        if not (job / name).exists():
+            raise HTTPException(404, "No object point clouds for this job (it has no uploaded scan)")
+        return FileResponse(job / name, media_type=DELIVERABLES[name], filename=f"{job_id}-objects.zip")
     out = job / "deliverables"
     if not (out / name).exists():
-        from seg3d.scene.deliver import write_deliverables
+        from seg3d.scene.extras import write_documents
 
-        write_deliverables(get_scene(job_id, units="m"), out)
+        with _CONVERT_LOCK:
+            write_documents(get_scene(job_id, units="m"), out, units="ft")
+    if not (out / name).exists():
+        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda)")
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 
