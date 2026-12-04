@@ -143,14 +143,19 @@ export async function segmentJob(
   }>,
   onStage?: (stage: string) => void,
 ): Promise<SegmentResult> {
-  const res = await fetch(`${API_BASE}/jobs/${jobId}/segment`, {
+  // `wait=true` keeps this request open until the job ends: on hosts that pause an instance once it has no
+  // open request (Vercel), that is what keeps the work running. Progress comes from polling alongside it.
+  let failed: string | null = null
+  const run = fetch(`${API_BASE}/jobs/${jobId}/segment?wait=true`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ job_id: jobId, ...opts }),
-  })
-  if (!res.ok) throw new Error(await res.text())
-  // The API runs segmentation in the background; poll until it finishes.
+  }).then(async (res) => {
+    if (!res.ok && res.status < 500) failed = await res.text() // refused (bad job, engine missing)
+  }).catch(() => { /* a dropped long request is fine: the status poll decides */ })
+  void run
   for (;;) {
+    if (failed) throw new Error(failed)
     await new Promise((r) => setTimeout(r, 1500))
     const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
     if (!poll.ok) throw new Error(await poll.text())

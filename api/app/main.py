@@ -37,6 +37,7 @@ MAX_UPLOAD = int(float(os.environ.get("ORT_MAX_UPLOAD_MB", "2048")) * 1024 * 102
 JOB_TTL_H = float(os.environ.get("ORT_JOB_TTL_HOURS", "72"))
 ORIGINS = [o.strip() for o in os.environ.get(
     "ORT_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173").split(",") if o.strip()]
+STALE_S = float(os.environ.get("ORT_STALE_MINUTES", "15")) * 60  # no progress for this long: report it as stopped
 _RUN_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ORT_MAX_RUNNING", "1")))
 _LOCK = threading.Lock()
 
@@ -150,20 +151,27 @@ def _local(job: Path, rel: str) -> Path | None:
 
 
 def _read_meta(job: Path) -> dict[str, Any]:
+    path = job / "meta.json"
+    local = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     if store.enabled():  # the newest status may have been written by the instance running the job
         try:
-            fresh = store.get_bytes(job.name, "meta.json")
-            if fresh:
-                (job / "meta.json").write_bytes(fresh)
+            raw = store.get_bytes(job.name, "meta.json")
+            shared = json.loads(raw) if raw else {}
+            # storage reads can be a few seconds stale: never let an older copy replace a newer one
+            if shared and shared.get("updated_at", 0) > local.get("updated_at", 0):
+                with _LOCK:
+                    path.write_text(json.dumps(shared, indent=2), encoding="utf-8")
+                return shared
         except Exception:  # noqa: BLE001
             pass
-    return json.loads((job / "meta.json").read_text(encoding="utf-8"))
+    return local
 
 
 def _write_meta(job: Path, **updates: Any) -> dict[str, Any]:
     with _LOCK:
         meta = json.loads((job / "meta.json").read_text(encoding="utf-8")) if (job / "meta.json").exists() else {}
         meta.update(updates)
+        meta["updated_at"] = time.time()
         tmp = job / "meta.json.tmp"
         tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         tmp.replace(job / "meta.json")
@@ -575,6 +583,9 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
 def get_job(job_id: str) -> dict[str, Any]:
     job = _job_dir(job_id)
     meta = _read_meta(job)
+    if meta.get("status") in ("queued", "running") and time.time() - meta.get("updated_at", time.time()) > STALE_S:
+        meta = _write_meta(job, status="failed", stage=None,
+                           error="Segmentation stopped (the server instance running it was recycled). Run it again.")
     result_path = job / "result.json"
     if meta.get("status") == "segmented" and not result_path.exists():
         _local(job, "result.json")
