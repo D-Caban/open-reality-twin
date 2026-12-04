@@ -7,10 +7,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv/api
-COPY pyproject.toml ./
+COPY pyproject.toml constraints.txt ./
 COPY seg3d ./seg3d
 COPY app ./app
-RUN pip install --no-cache-dir ".[formats,interop,llm,knowledge]"
+RUN pip install --no-cache-dir -c constraints.txt ".[formats,interop,llm,knowledge]"
 
 ENV ORT_DATA_DIR=/tmp/ort-data \
     ORT_ALLOWED_ORIGINS=* \
