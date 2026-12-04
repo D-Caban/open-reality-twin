@@ -104,6 +104,8 @@ const SAMPLE = `${BASE}samples/warehouse`
 
 const boxOf = (o: SegObject) => new THREE.Box3(new THREE.Vector3(...o.aabb.min), new THREE.Vector3(...o.aabb.max))
 
+const mbOf = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
+
 /** Hand-over files the API makes (feet and inches; DXF in feet). */
 const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean }> = {
   'floorplan.svg': { label: 'Floor plan (SVG)', title: 'Opens in the browser; scale bar in feet', open: true },
@@ -988,7 +990,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       if (!isPly) {
         // E57, LAS/LAZ, PCD, meshes, .splat/.spz: the API converts, then the viewer draws its PLY preview
         setBusy(`Uploading ${file.name}…`)
-        const meta = await uploadPly(file)
+        const meta = await uploadPly(file, (sent, total) => setBusy(`Uploading ${file.name}: ${mbOf(sent)} of ${mbOf(total)} MB…`))
         setJobId(meta.job_id)
         setApiOk(true)
         setBusy(`Converting ${file.name.split('.').pop()?.toUpperCase()} to points…`)
@@ -1007,7 +1009,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setMode('app')
       setBusy('Uploading to API…')
       try {
-        const meta = await uploadPly(file)
+        const meta = await uploadPly(file, (sent, total) => setBusy(`Uploading to API: ${mbOf(sent)} of ${mbOf(total)} MB…`))
         setJobId(meta.job_id)
         setApiOk(true)
       } catch {

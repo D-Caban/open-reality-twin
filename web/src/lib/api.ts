@@ -76,16 +76,45 @@ export type AskResult = {
 
 export type ChatTurn = { role: 'user' | 'assistant'; content: string }
 
-export async function uploadPly(file: File): Promise<{ job_id: string; filename: string; bytes: number }> {
-  const body = new FormData()
-  body.append('file', file)
-  const res = await fetch(`${API_BASE}/jobs`, { method: 'POST', body })
+async function okJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let msg = await res.text()
     try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
     throw new Error(msg)
   }
   return res.json()
+}
+
+/** One request carries up to this much; bigger scans go up in pieces (hosts such as Vercel cap a request at 4.5 MB). */
+const CHUNK = 4_000_000
+
+export async function uploadPly(
+  file: File,
+  onProgress?: (sent: number, total: number) => void,
+): Promise<{ job_id: string; filename: string; bytes: number }> {
+  if (file.size <= CHUNK) {
+    const body = new FormData()
+    body.append('file', file)
+    const meta = await okJson<{ job_id: string; filename: string; bytes: number }>(await fetch(`${API_BASE}/jobs`, { method: 'POST', body }))
+    onProgress?.(file.size, file.size)
+    return meta
+  }
+  const start = await okJson<{ job_id: string }>(await fetch(`${API_BASE}/jobs/upload`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: file.name, bytes: file.size }),
+  }))
+  for (let offset = 0; offset < file.size; offset += CHUNK) {
+    const piece = file.slice(offset, Math.min(offset + CHUNK, file.size))
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(`${API_BASE}/jobs/${start.job_id}/chunk?offset=${offset}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: piece,
+      })
+      if (res.ok) break
+      if (attempt >= 2 || res.status < 500) await okJson(res)
+      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+    }
+    onProgress?.(Math.min(offset + CHUNK, file.size), file.size)
+  }
+  return okJson(await fetch(`${API_BASE}/jobs/${start.job_id}/upload/finish`, { method: 'POST' }))
 }
 
 /** Upload as a point PLY the viewer can draw (the API converts E57, LAS/LAZ, meshes and splats). */

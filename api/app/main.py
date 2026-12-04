@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -47,7 +47,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT"],
     allow_headers=["*"],
 )
 
@@ -388,6 +388,75 @@ async def create_job(file: UploadFile = File(...)) -> dict[str, Any]:
             out.write(chunk)
     return _write_meta(job, job_id=job_id, filename=Path(name).name, bytes=size, source=dest.name,
                        status="uploaded", created_at=time.time())
+
+
+class UploadStart(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    bytes: int = Field(..., gt=0)
+
+
+def _check_ext(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    try:
+        from seg3d.formats import SUPPORTED, UNSUPPORTED
+    except ImportError:
+        SUPPORTED, UNSUPPORTED = [".ply", ".pcd"], {}
+    if ext in UNSUPPORTED:
+        raise HTTPException(400, f"{ext} is not supported. {UNSUPPORTED[ext]}")
+    if ext not in SUPPORTED:
+        raise HTTPException(400, f"Upload one of: {' '.join(SUPPORTED)}")
+    return ext
+
+
+@app.post("/jobs/upload")
+def start_upload(req: UploadStart) -> dict[str, Any]:
+    """Chunked upload for scans larger than one request allows (Vercel caps a request body at 4.5 MB):
+    POST /jobs/upload {filename, bytes} -> PUT /jobs/{id}/chunk?offset=N (raw bytes, in order)
+    -> POST /jobs/{id}/upload/finish. Small files can still use POST /jobs."""
+    _cleanup_old_jobs()
+    ext = _check_ext(req.filename)
+    if req.bytes > MAX_UPLOAD:
+        raise HTTPException(413, f"File is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
+    job_id = uuid.uuid4().hex[:12]
+    job = DATA_ROOT / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    (job / "upload.part").write_bytes(b"")
+    return _write_meta(job, job_id=job_id, filename=Path(req.filename).name, bytes=req.bytes, source=f"source{ext}",
+                       received=0, status="uploading", created_at=time.time())
+
+
+@app.put("/jobs/{job_id}/chunk")
+async def upload_chunk(job_id: str, offset: int, request: Request) -> dict[str, Any]:
+    job = _job_dir(job_id)
+    meta = _read_meta(job)
+    part = job / "upload.part"
+    if meta.get("status") != "uploading" or not part.exists():
+        raise HTTPException(409, "This job is not receiving an upload")
+    have = part.stat().st_size
+    data = await request.body()
+    if offset + len(data) <= have:  # a retried chunk that already arrived
+        return {"job_id": job_id, "received": have}
+    if offset != have:
+        raise HTTPException(409, f"Expected offset {have}, got {offset}")
+    if have + len(data) > meta["bytes"]:
+        raise HTTPException(400, "More data than announced")
+    with part.open("ab") as fh:
+        fh.write(data)
+    return {"job_id": job_id, "received": have + len(data)}
+
+
+@app.post("/jobs/{job_id}/upload/finish")
+def finish_upload(job_id: str) -> dict[str, Any]:
+    job = _job_dir(job_id)
+    meta = _read_meta(job)
+    part = job / "upload.part"
+    if meta.get("status") != "uploading" or not part.exists():
+        raise HTTPException(409, "This job is not receiving an upload")
+    got = part.stat().st_size
+    if got != meta["bytes"]:
+        raise HTTPException(409, f"Upload incomplete: {got} of {meta['bytes']} bytes")
+    part.replace(job / meta["source"])
+    return _write_meta(job, status="uploaded", received=got)
 
 
 @app.post("/jobs/{job_id}/segment")
