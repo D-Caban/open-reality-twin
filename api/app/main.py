@@ -12,6 +12,7 @@ Jobs run in a background thread; clients poll GET /jobs/{id}. Configuration (env
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 DATA_ROOT = Path(os.environ.get("ORT_DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
@@ -32,7 +34,7 @@ DATA_ROOT.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD = int(float(os.environ.get("ORT_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
 JOB_TTL_H = float(os.environ.get("ORT_JOB_TTL_HOURS", "72"))
 ORIGINS = [o.strip() for o in os.environ.get(
-    "ORT_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]
+    "ORT_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173").split(",") if o.strip()]
 _RUN_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ORT_MAX_RUNNING", "1")))
 _LOCK = threading.Lock()
 
@@ -67,6 +69,54 @@ class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=12)
     mode: str = Field("auto", pattern="^(auto|claude|rules)$")
+    # the scene graph is metric; imperial converts feet / inches in the question to metres and the
+    # answer's metres to feet and inches
+    units: str = Field("imperial", pattern="^(imperial|metric)$")
+
+
+_NUM = r"(\d+(?:\.\d+)?)"
+
+
+def _ft_in(m: float) -> str:
+    inches = round(m / 0.0254)
+    ft, inch = divmod(inches, 12)
+    return f"{ft}′ {inch}″" if ft else f"{inch}″"
+
+
+def answer_to_imperial(text: str) -> str:
+    """Metres in an answer -> feet and inches (lengths over 30 m in feet), m² -> sq ft, cm / mm -> inches."""
+    import re
+
+    def sq(mt):
+        return f"{round(float(mt.group(1)) * 10.7639):,} sq ft"
+
+    def lin(mt):
+        v = float(mt.group(1))
+        return f"{v / 0.3048:,.1f} ft" if v >= 30 else _ft_in(v)
+
+    text = re.sub(_NUM + r"\s?(?:m²|m2|sq\.? ?m)\b", sq, text)
+    # "3.96 × 3.05 m": both sides are metres
+    text = re.sub(_NUM + r"\s?([×x])\s?" + _NUM + r"\s?m\b(?![/²])",
+                  lambda mt: f"{_ft_in(float(mt.group(1)))} {mt.group(2)} {_ft_in(float(mt.group(3)))}", text)
+    # plan coordinates "x 0.27–4.23" (metres, no unit) -> feet
+    text = re.sub(r"\b([xyz]) " + _NUM + r"[–-]" + _NUM + r"\b(?!\s?(?:m|ft|in)\b)",
+                  lambda mt: f"{mt.group(1)} {float(mt.group(2)) / 0.3048:.1f}–{float(mt.group(3)) / 0.3048:.1f} ft", text)
+    text = re.sub(_NUM + r"\s?cm\b", lambda mt: f"{float(mt.group(1)) / 2.54:.1f} in", text)
+    text = re.sub(_NUM + r"\s?mm\b", lambda mt: f"{float(mt.group(1)) / 25.4:.2f} in", text)
+    return re.sub(_NUM + r"\s?m\b(?![/²])", lin, text)
+
+
+def question_to_metric(text: str) -> str:
+    """Feet / inches in a question -> metres, so the metric scene graph tools read it."""
+    import re
+
+    text = re.sub(_NUM + r"\s?(?:ft|feet|foot|')\s?" + _NUM + r"\s?(?:in|inch|inches|\")",
+                  lambda mt: f"{float(mt.group(1)) * 0.3048 + float(mt.group(2)) * 0.0254:.2f} m", text)
+    text = re.sub(_NUM + r"\s?x\s?" + _NUM + r"\s?(?:ft|feet|foot)\b",
+                  lambda mt: f"{float(mt.group(1)) * 0.3048:.2f} x {float(mt.group(2)) * 0.3048:.2f} m", text)
+    text = re.sub(_NUM + r"\s?(?:sq\.? ?ft|ft²|square feet)", lambda mt: f"{float(mt.group(1)) * 0.092903:.1f} m²", text)
+    text = re.sub(_NUM + r"\s?(?:ft|feet|foot)\b|" + _NUM + r"'", lambda mt: f"{float(mt.group(1) or mt.group(2)) * 0.3048:.2f} m", text)
+    return re.sub(_NUM + r"\s?(?:in|inch|inches)\b|" + _NUM + r'"(?! )', lambda mt: f"{float(mt.group(1) or mt.group(2)) * 0.0254:.3f} m", text)
 
 
 # ------------------------------------------------------------------ job store
@@ -211,10 +261,32 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
             _write_meta(job, stage="building scene graph")
             scene, scene_error = None, None
             try:
+                from seg3d.formats import load_any
                 from seg3d.scene import build_scene_from_selectables
 
-                scene, _ = build_scene_from_selectables(out_dir, include_voxels=False)
+                # labels transferred to the full-resolution cloud: the export is downsampled and
+                # outlier-filtered, which strips thin MEP (hanger rods, sprinkler heads, conduit)
+                full = load_any(source, max_points=None)
+                scene, lab = build_scene_from_selectables(out_dir, points=full.points, include_voxels=False)
                 (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+                _write_meta(job, stage="building voxel model")
+                try:
+                    _write_voxels(job, full.points, full.colors, lab, scene)
+                except Exception as exc:  # noqa: BLE001 — the point cloud still shows without it
+                    (job / "voxels.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+                _write_meta(job, stage="building knowledge graph")
+                try:
+                    _write_knowledge(job)
+                except Exception as exc:  # noqa: BLE001 — Q&A still works on the scene graph without it
+                    (job / "knowledge.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+                _write_meta(job, stage="exporting objects")
+                try:  # every scene-graph object as its own PLY (after the knowledge step, which adds loads)
+                    from seg3d.scene.extras import write_object_plys
+
+                    final = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+                    write_object_plys(full.points, full.colors, lab, final, job)
+                except Exception as exc:  # noqa: BLE001 — the rest of the job is still useful
+                    (job / "objects.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
             except Exception as exc:  # noqa: BLE001 — segmentation is still useful without Q&A
                 scene_error = f"Scene graph failed: {exc}"
 
@@ -224,6 +296,44 @@ def _segment_worker(job: Path, req: SegmentRequest) -> None:
         except Exception as exc:  # noqa: BLE001 — surface pipeline errors to the client
             (job / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
             _write_meta(job, status="failed", stage=None, error=f"Segmentation failed: {exc}")
+
+
+def _write_voxels(job: Path, points: Any, colors: Any, lab: Any, scene: dict) -> None:
+    """VoxelMind voxel model (feet, scene frame) plus the transform back to the scan's frame."""
+    import numpy as np
+    from seg3d.scene.render import voxel_payload
+
+    R = np.array(scene["frame"]["rotation_to_zup"], dtype=np.float64)
+    vox = voxel_payload(np.asarray(points, np.float64) @ R.T, lab, scene, colors=colors)
+    vox["frame"] = {"rotation_to_zup": scene["frame"]["rotation_to_zup"], "floor_z_m": scene["envelope"]["floor_z"]}
+    tmp = job / "voxels.tmp"
+    tmp.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(job / "voxels.json")
+
+
+def _write_knowledge(job: Path) -> dict:
+    """Loads (crates) segmented into objects, then the knowledge graph: knowledge.json for the page,
+    knowledge.ttl for RDF tools. Rewrites scene.json and voxels.json with the new objects."""
+    from seg3d.scene.render import to_imperial
+
+    from .knowledge import build_knowledge, turtle, web_payload
+    from .knowledge.instances import add_loads
+
+    scene = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+    scene_ft = to_imperial(scene)
+    vpath = job / "voxels.json"
+    if vpath.exists():
+        vox = json.loads(vpath.read_text(encoding="utf-8"))
+        add_loads(scene, scene_ft, vox)
+        (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+        vpath.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+        scene_ft = to_imperial(scene)
+    K = build_knowledge(scene_ft, use_owlrl=_use_owlrl())
+    name = (scene.get("meta") or {}).get("name", job.name)
+    web = web_payload(K, name)
+    (job / "knowledge.json").write_text(json.dumps(web, separators=(",", ":")), encoding="utf-8")
+    (job / "knowledge.ttl").write_text(turtle(K, name), encoding="utf-8")
+    return web
 
 
 # ------------------------------------------------------------------ routes
@@ -291,9 +401,10 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
     meta = _read_meta(job)
     if meta.get("status") == "running":
         return meta
-    for stale in ("result.json", "scene.json", "error.log"):
+    for stale in ("result.json", "scene.json", "error.log", "objects.json", "objects.zip", "objects.error.log"):
         (job / stale).unlink(missing_ok=True)
     shutil.rmtree(job / "deliverables", ignore_errors=True)
+    shutil.rmtree(job / "objects", ignore_errors=True)
     _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
     thread = threading.Thread(target=_segment_worker, args=(job, body), daemon=True)
     thread.start()
@@ -328,41 +439,176 @@ def preview_ply(job_id: str) -> FileResponse:
 
 
 @app.get("/jobs/{job_id}/scene")
-def get_scene(job_id: str) -> dict[str, Any]:
+def get_scene(job_id: str, units: str = "m") -> dict[str, Any]:
+    """The scene graph; `?units=ft` in feet with heights from the floor (the viewer's in-browser tools)."""
     job = _job_dir(job_id)
     path = job / "scene.json"
     if not path.exists():
         raise HTTPException(409, "No scene graph yet: run segmentation first")
-    return json.loads(path.read_text(encoding="utf-8"))
+    scene = json.loads(path.read_text(encoding="utf-8"))
+    if units == "ft":
+        from seg3d.scene.render import to_imperial
+
+        return to_imperial(scene)
+    return scene
+
+
+@app.get("/jobs/{job_id}/voxels.json")
+def get_voxels(job_id: str) -> FileResponse:
+    """Voxel model for the 3-D viewer (built with the scene graph)."""
+    job = _job_dir(job_id)
+    path = job / "voxels.json"
+    if not path.exists():
+        raise HTTPException(409, "No voxel model for this job: run segmentation first")
+    return FileResponse(path, media_type="application/json")
+
+
+class SceneImport(BaseModel):
+    scene: dict[str, Any]
+    name: str = Field("scene.json", max_length=200)
+
+
+@app.post("/jobs/from-scene")
+def import_scene(body: SceneImport) -> dict[str, Any]:
+    """Start a job from an existing VoxelMind scene graph (e.g. the bundled sample): Q&A and deliverables
+    work at once, without uploading or segmenting a scan."""
+    scene = body.scene
+    if not isinstance(scene.get("objects"), list) or "envelope" not in scene or "frame" not in scene:
+        raise HTTPException(400, "Not a VoxelMind scene graph (needs objects, envelope and frame)")
+    if str((scene.get("meta") or {}).get("units", "m")).strip().lower() in ("ft", "feet", "imperial"):
+        raise HTTPException(400, "Import the metric scene graph (meta.units = m)")
+    _cleanup_old_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    job = DATA_ROOT / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+    summary = {"counts": scene.get("counts", {}), "doors": len(scene.get("doors", [])),
+               "aisles": len(scene.get("aisles", [])), "envelope": scene["envelope"],
+               "pipeline": (scene.get("meta") or {}).get("pipeline")}
+    result = {"job_id": job_id, "status": "segmented", "objects": [], "object_count": 0,
+              "scene": summary, "scene_error": None}
+    (job / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    return _write_meta(job, job_id=job_id, filename=Path(body.name).name, status="segmented",
+                       created_at=time.time(), result=result)
+
+
+@app.get("/jobs/{job_id}/knowledge.json")
+def get_knowledge(job_id: str) -> FileResponse:
+    """The knowledge graph for the page: triples (asserted and inferred), vocabulary, rule findings."""
+    job = _job_dir(job_id)
+    path = job / "knowledge.json"
+    if not path.exists():
+        if not (job / "scene.json").exists():
+            raise HTTPException(409, "No scene graph yet: run segmentation first")
+        _write_knowledge(job)
+    return FileResponse(path, media_type="application/json")
+
+
+class SparqlRequest(BaseModel):
+    query: str = Field(..., max_length=20_000)
+
+
+@app.post("/jobs/{job_id}/sparql")
+def sparql_job(job_id: str, req: SparqlRequest) -> dict[str, Any]:
+    """SPARQL 1.1 over the job's knowledge graph (ontology + instance data), with rdflib."""
+    from .knowledge.rdf import have_rdflib, sparql
+
+    if not have_rdflib():
+        raise HTTPException(501, "SPARQL on the server needs rdflib: pip install rdflib owlrl")
+    job = _job_dir(job_id)
+    if not (job / "knowledge.ttl").exists():
+        _write_knowledge(job)
+    ttl = job / "knowledge.ttl"
+    try:
+        return sparql(_reasoned_graph(str(ttl), ttl.stat().st_mtime_ns), req.query)
+    except Exception as exc:  # noqa: BLE001 — a bad query is the client's to fix
+        raise HTTPException(400, f"SPARQL error: {exc}") from exc
+
+
+@functools.lru_cache(maxsize=8)
+def _reasoned_graph(ttl_path: str, _mtime_ns: int):
+    """Ontology + instance data + OWL 2 RL inferences as an rdflib Graph, so server SPARQL sees what the
+    page sees (?x a ort:Goods, ?rack ort:contains ?load ...). Cached per job and file version."""
+    from .knowledge import ONTOLOGY
+    from .knowledge.rdf import from_rdflib, owlrl_closure, parse_turtle, reason, to_rdflib
+
+    data, _ = parse_turtle(Path(ttl_path).read_text(encoding="utf-8"))
+    onto, _ = parse_turtle(ONTOLOGY.read_text(encoding="utf-8"))
+    if _use_owlrl():
+        g = to_rdflib(set(data) | set(onto))
+        owlrl_closure(g)
+        return to_rdflib(from_rdflib(g))
+    closure, _ = reason(set(data) | set(onto))
+    return to_rdflib(closure)
+
+
+def _use_owlrl() -> bool:
+    """ORT_OWLRL=1: full OWL 2 RL with owlrl (slower) instead of the built-in subset."""
+    return os.environ.get("ORT_OWLRL", "").strip().lower() in ("1", "true", "yes")
 
 
 @app.post("/jobs/{job_id}/ask")
 def ask_job(job_id: str, req: AskRequest) -> dict[str, Any]:
     from seg3d.scene import ask
 
-    scene = get_scene(job_id)
+    scene = get_scene(job_id, units="m")
     history = [{"role": h.get("role"), "content": str(h.get("content", ""))[:4000]}
                for h in req.history if h.get("role") in ("user", "assistant")]
+    question = question_to_metric(req.question) if req.units == "imperial" else req.question
     try:
-        return ask(req.question, scene, history=history, mode=req.mode)
+        res = ask(question, scene, history=history, mode=req.mode)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
+    if req.units == "imperial" and isinstance(res.get("answer"), str):
+        res["answer"] = answer_to_imperial(res["answer"])
+        res["units"] = "imperial"
+    return res
 
 
-DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html"}
+DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
+                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip"}
+
+
+@app.get("/jobs/{job_id}/deliverables")
+def list_deliverables(job_id: str) -> dict[str, Any]:
+    """What this job can hand over: documents (made on first request) and per-object PLYs (made by the job)."""
+    job = _job_dir(job_id)
+    if not (job / "scene.json").exists():
+        raise HTTPException(409, "No scene graph yet: run segmentation first")
+    objects = {}
+    if (job / "objects.json").exists():
+        objects = json.loads((job / "objects.json").read_text(encoding="utf-8"))
+    docs = ["floorplan.svg", "floorplan.dxf", "report.html"]
+    try:
+        import pxr  # noqa: F401
+        docs.append("scene.usda")
+    except ImportError:
+        pass
+    docs.append("scene.graphml")
+    if (job / "objects.zip").exists():
+        docs.append("objects.zip")
+    return {"documents": docs, "objects": objects, "units": "ft"}
 
 
 @app.get("/jobs/{job_id}/deliverables/{name}")
 def get_deliverable(job_id: str, name: str) -> FileResponse:
-    """Floor plan (SVG / DXF) or audit report (HTML), generated from the scene graph on first request."""
+    """Floor plan (SVG / DXF, feet), audit report (HTML, feet and inches), OpenUSD stage, GraphML scene graph,
+    or every object as a PLY (ZIP). Documents are generated from the scene graph on first request."""
     if name not in DELIVERABLES:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
     job = _job_dir(job_id)
+    if name == "objects.zip":
+        if not (job / name).exists():
+            raise HTTPException(404, "No object point clouds for this job (it has no uploaded scan)")
+        return FileResponse(job / name, media_type=DELIVERABLES[name], filename=f"{job_id}-objects.zip")
     out = job / "deliverables"
     if not (out / name).exists():
-        from seg3d.scene.deliver import write_deliverables
+        from seg3d.scene.extras import write_documents
 
-        write_deliverables(get_scene(job_id), out)
+        with _CONVERT_LOCK:
+            write_documents(get_scene(job_id, units="m"), out, units="ft")
+    if not (out / name).exists():
+        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda)")
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 
@@ -380,3 +626,11 @@ def get_file(job_id: str, file_path: str) -> FileResponse:
     elif target.suffix.lower() == ".json":
         media = "application/json"
     return FileResponse(target, media_type=media, filename=target.name)
+
+
+# ------------------------------------------------------------------ one app: the built web viewer
+# `npm run build` in web/ (or ORT_WEB_DIST) and the API serves the viewer at /, so one process runs
+# upload, segmentation, the scene graph, Q&A and the 3-D viewer together.
+WEB_DIST = Path(os.environ.get("ORT_WEB_DIST", Path(__file__).resolve().parents[2] / "web" / "dist"))
+if (WEB_DIST / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=WEB_DIST, html=True), name="web")

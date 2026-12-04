@@ -1,4 +1,12 @@
-const API_BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8787'
+/**
+ * The API: VITE_API_URL when set; the Vite dev / preview servers talk to a local API on :8787; a build
+ * served by the API itself (one app) uses its own origin.
+ */
+const devPorts = ['5173', '4173']
+const API_BASE: string = import.meta.env.VITE_API_URL ??
+  (typeof window !== 'undefined' && !devPorts.includes(window.location.port) && window.location.protocol.startsWith('http')
+    ? window.location.origin
+    : 'http://127.0.0.1:8787')
 
 export type SegObject = {
   id: string
@@ -128,14 +136,29 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   const res = await fetch(`${API_BASE}/jobs/${jobId}/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, history: history.slice(-8) }),
+    body: JSON.stringify({ question, history: history.slice(-8), units: 'imperial' }),
   })
   if (!res.ok) throw new Error(await res.text())
   return res.json()
 }
 
-export function deliverableUrl(jobId: string, name: 'floorplan.svg' | 'floorplan.dxf' | 'report.html'): string {
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip'
+
+export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
+}
+
+/** What a job can hand over: documents (feet) and every scene-graph object as a PLY in the scan's own coordinates. */
+export type Deliverables = {
+  documents: DocumentName[]
+  objects: Record<string, { file: string; points: number; class: string }>
+  units: string
+}
+
+export async function listDeliverables(jobId: string): Promise<Deliverables> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/deliverables`)
+  if (!res.ok) throw new Error(await res.text())
+  return res.json()
 }
 
 export function objectDownloadUrl(jobId: string, relPath: string): string {
@@ -143,7 +166,46 @@ export function objectDownloadUrl(jobId: string, relPath: string): string {
 }
 
 export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean }> {
-  const res = await fetch(`${API_BASE}/health`)
+  const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(5000) })
   if (!res.ok) throw new Error('API unreachable')
   return res.json()
+}
+
+async function json<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    let msg = await res.text()
+    try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+/** Full VoxelMind scene graph (metric, Z-up scene frame) of a segmented job. */
+export async function fetchScene<T>(jobId: string, units: 'm' | 'ft' = 'm'): Promise<T> {
+  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
+}
+
+/** Voxel model built with the scene graph. */
+export async function fetchVoxels<T>(jobId: string): Promise<T> {
+  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
+}
+
+/** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */
+export async function importScene(scene: unknown, name: string): Promise<{ job_id: string }> {
+  return json(await fetch(`${API_BASE}/jobs/from-scene`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scene, name }),
+  }))
+}
+
+/** The job's knowledge graph (knowledge.json), or null when the server has none. */
+export async function fetchKnowledge<T>(jobId: string): Promise<T | null> {
+  try {
+    const r = await fetch(`${API_BASE}/jobs/${jobId}/knowledge.json`)
+    return r.ok ? ((await r.json()) as T) : null
+  } catch {
+    return null
+  }
 }

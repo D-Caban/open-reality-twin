@@ -1,0 +1,24 @@
+# Spatial reasoning stack for point clouds, Gaussian splats and voxels: CPU, pip-installable on Python 3.10-3.13.
+# Installed and checked by tests/test_spatial_stack.py (tested versions in brackets). These are available to the
+# code; the knowledge layer does not call them yet.
+#   pip install -r requirements.txt -r requirements-spatial.txt
+#
+# Gaussian splats and point clouds
+gsply>=0.4             # [0.4.6]  fast 3DGS PLY read/write (NumPy + Numba): splat -> means -> voxel grid
+point-cloud-utils>=0.34  # [0.34.0] voxel downsampling, k-NN normals, mesh/point distances
+# knowledge graph: faster stores and reasoners, validation, building ontologies
+pyoxigraph>=0.5        # [0.5.13] Rust SPARQL 1.1 store (counts in ~1 ms on the warehouse)
+oxrdflib>=0.5          # [0.5.0]  rdflib.Graph(store="Oxigraph"): rdflib API on the Oxigraph store
+pyshacl>=0.40          # [0.40.2] SHACL validation of the instance data (shapes as data quality rules)
+brickschema>=0.8       # [0.8.0]  Brick building/MEP ontology; brings `reasonable` [0.4.4], a Rust OWL 2 RL reasoner
+                       #          (0.2 s vs owlrl's 13 s on the warehouse, same site facts)
+# BIM and LLM tool use
+ifcopenshell>=0.9      # [0.9.0.post1] IFC4 out (storeys, spaces, elements) for scan-to-BIM
+mcp>=2.0               # [2.3.0]  official MCP SDK (2.x: MCPServer, formerly FastMCP) for spatial tools to Claude
+anthropic>=0.40        # [2.17.0] Claude SDK
+# Needs a CUDA GPU (not installable or testable on a CPU host):
+#   fvdb-core / fvdb-reality-capture 0.7   NVIDIA sparse voxels + Gaussian splatting (CUDA 13, PyTorch)
+#   gsplat 1.5                             3DGS training / rendering (CUDA)
+#   Pointcept Utonia / Sonata (PTv3)       pre-trained point cloud encoders (spconv, FlashAttention)
+#   SpatialLM                              point cloud -> structured indoor layout LLM
+# Not pip-installable here: topologicpy (needs pythonocc-core from conda), python-pdal (needs libpdal).

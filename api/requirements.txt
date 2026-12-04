@@ -1,14 +1,5 @@
-fastapi>=0.115
-uvicorn[standard]>=0.32
-python-multipart>=0.0.12
-numpy>=1.24
-plyfile>=1.0
-scipy>=1.10
-# seg3d >= 0.3 (segmentation + VoxelMind scene graph / Q&A).
-# Until Segmentation_Multi-Order-RANSAC-DBSCAN PR #3 is merged, install from its branch:
-#   pip install "seg3d @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git@voxelmind-integration"
-# After the merge:
-#   pip install "seg3d @ git+https://github.com/D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN.git"
-# or a sibling clone:  pip install -e ../../Segmentation_Multi-Order-RANSAC-DBSCAN
-# Open3D is pulled in by seg3d; on Linux you may need:
-#   export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"
+# Everything (engine + API + knowledge graph + format readers + OpenUSD + Claude SDK), from this folder:
+#   pip install -e ".[all]"
+# This file does the same for tools that only read requirements files.
+-e .[all]
+# spatial reasoning, splat / voxel and BIM tooling (optional, installed and smoke-tested): requirements-spatial.txt

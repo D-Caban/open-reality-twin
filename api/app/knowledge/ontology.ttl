@@ -1,0 +1,142 @@
+@prefix ort:  <https://d-caban.github.io/open-reality-twin/ontology#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix bot:  <https://w3id.org/bot#> .
+
+# Open Reality Twin ontology (OWL 2 RL profile): what a segmented 3-D scan of a building contains,
+# how the parts relate in space, and the words people use for them (skos:altLabel), so a question about
+# "crates", "boxes" or "cartons" finds ort:Load. Units: feet, square feet, cubic feet; heights are above
+# the floor. Aligned with the W3C Building Topology Ontology (BOT) for spaces and elements.
+
+<https://d-caban.github.io/open-reality-twin/ontology> a owl:Ontology ;
+    rdfs:label "Open Reality Twin ontology" ;
+    owl:versionInfo "1.0" ;
+    rdfs:comment "Classes, spatial relations and synonyms for scan-derived digital twins of buildings (warehouses first)." .
+
+# ---------------------------------------------------------------- classes
+ort:PhysicalObject a owl:Class ; rdfs:subClassOf bot:Element ; rdfs:label "physical object" .
+
+ort:Structure a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "structure" .
+ort:Column a owl:Class ; rdfs:subClassOf ort:Structure ; rdfs:label "column" ; skos:altLabel "pillar", "post", "stanchion" .
+ort:Wall a owl:Class ; rdfs:subClassOf ort:Structure ; rdfs:label "wall" .
+ort:Partition a owl:Class ; rdfs:subClassOf ort:Structure ; rdfs:label "partition" ; skos:altLabel "divider" .
+
+ort:StorageEquipment a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "storage equipment" .
+ort:Rack a owl:Class ; rdfs:subClassOf ort:StorageEquipment ; rdfs:label "rack" ; skos:altLabel "racking", "shelving", "shelf", "rack row", "pallet rack" .
+ort:Pallet a owl:Class ; rdfs:subClassOf ort:StorageEquipment ; rdfs:label "pallet" ; skos:altLabel "skid" .
+ort:RackSlot a owl:Class ; rdfs:label "rack slot" ; skos:altLabel "pallet position", "slot", "location", "bin", "bay position" .
+
+ort:Goods a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "goods" ; skos:altLabel "inventory", "stock", "product", "merchandise" .
+ort:Load a owl:Class ; rdfs:subClassOf ort:Goods ; rdfs:label "load" ;
+    skos:prefLabel "load" ;
+    skos:altLabel "crate", "box", "carton", "case", "tote", "package", "parcel", "unit load", "pallet load", "item" ;
+    rdfs:comment "One unit of stored goods: a crate, box or carton on a pallet or in a rack slot, segmented from the scan's load voxels." .
+
+ort:Vehicle a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "vehicle" .
+ort:Forklift a owl:Class ; rdfs:subClassOf ort:Vehicle ; rdfs:label "forklift" ; skos:altLabel "lift truck", "reach truck", "fork truck" .
+
+ort:Furnishing a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "furnishing" .
+ort:Furniture a owl:Class ; rdfs:subClassOf ort:Furnishing ; rdfs:label "furniture" .
+ort:Chair a owl:Class ; rdfs:subClassOf ort:Furnishing ; rdfs:label "chair" .
+ort:Table a owl:Class ; rdfs:subClassOf ort:Furnishing ; rdfs:label "table" ; skos:altLabel "desk", "bench" .
+ort:Equipment a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "equipment" ; skos:altLabel "machine", "unit" .
+ort:UnclassifiedObject a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "object" .
+
+ort:MEPElement a owl:Class ; rdfs:subClassOf ort:PhysicalObject ; rdfs:label "MEP element" ; skos:altLabel "services", "building services", "utilities" .
+ort:DistributionElement a owl:Class ; rdfs:subClassOf ort:MEPElement ; rdfs:label "distribution element" ; skos:altLabel "run" .
+ort:Pipe a owl:Class ; rdfs:subClassOf ort:DistributionElement ; rdfs:label "pipe" ; skos:altLabel "piping", "pipework", "line" .
+ort:Duct a owl:Class ; rdfs:subClassOf ort:DistributionElement ; rdfs:label "duct" ; skos:altLabel "ductwork", "air duct" .
+ort:CableTray a owl:Class ; rdfs:subClassOf ort:DistributionElement ; rdfs:label "cable tray" ; skos:altLabel "tray", "cable ladder" .
+ort:Conduit a owl:Class ; rdfs:subClassOf ort:DistributionElement ; rdfs:label "conduit" .
+ort:TerminalUnit a owl:Class ; rdfs:subClassOf ort:MEPElement ; rdfs:label "terminal unit" .
+ort:SprinklerHead a owl:Class ; rdfs:subClassOf ort:TerminalUnit ; rdfs:label "sprinkler head" ; skos:altLabel "sprinkler", "head", "fire sprinkler" .
+ort:Diffuser a owl:Class ; rdfs:subClassOf ort:TerminalUnit ; rdfs:label "diffuser" ; skos:altLabel "vent", "grille", "air terminal" .
+ort:LightFixture a owl:Class ; rdfs:subClassOf ort:TerminalUnit ; rdfs:label "light fixture" ; skos:altLabel "light", "luminaire", "lamp" .
+ort:Hanger a owl:Class ; rdfs:subClassOf ort:MEPElement ; rdfs:label "hanger" ; skos:altLabel "support", "pipe hanger" .
+ort:Fitting a owl:Class ; rdfs:subClassOf ort:MEPElement ; rdfs:label "fitting" ; skos:altLabel "elbow", "tee", "reducer" .
+
+ort:System a owl:Class ; rdfs:label "building system" .
+ort:FireProtectionSystem a owl:Class ; rdfs:subClassOf ort:System ; rdfs:label "fire protection system" ; skos:altLabel "sprinkler system", "fire sprinklers", "FP" .
+ort:HVACSystem a owl:Class ; rdfs:subClassOf ort:System ; rdfs:label "HVAC system" ; skos:altLabel "air system", "mechanical" .
+ort:HVACSupplySystem a owl:Class ; rdfs:subClassOf ort:HVACSystem ; rdfs:label "HVAC supply air" ; skos:altLabel "supply air", "HS" .
+ort:HVACReturnSystem a owl:Class ; rdfs:subClassOf ort:HVACSystem ; rdfs:label "HVAC return air" ; skos:altLabel "return air", "HR" .
+ort:ElectricalSystem a owl:Class ; rdfs:subClassOf ort:System ; rdfs:label "electrical system" ; skos:altLabel "power", "EL" .
+ort:LightingSystem a owl:Class ; rdfs:subClassOf ort:System ; rdfs:label "lighting system" ; skos:altLabel "lighting", "LT" .
+ort:PlumbingSystem a owl:Class ; rdfs:subClassOf ort:System ; rdfs:label "plumbing system" ; skos:altLabel "plumbing", "process pipe", "PL" .
+
+ort:Space a owl:Class ; rdfs:subClassOf bot:Space ; rdfs:label "space" .
+ort:Zone a owl:Class ; rdfs:subClassOf ort:Space ; rdfs:label "zone" ; skos:altLabel "area", "room" .
+ort:Aisle a owl:Class ; rdfs:subClassOf ort:Space ; rdfs:label "aisle" ; skos:altLabel "corridor", "lane" .
+ort:Opening a owl:Class ; rdfs:label "opening" .
+ort:Door a owl:Class ; rdfs:subClassOf ort:Opening ; rdfs:label "door" ; skos:altLabel "dock door", "doorway", "exit", "roller door" .
+
+ort:Finding a owl:Class ; rdfs:label "finding" ; rdfs:comment "A fact inferred by the rule engine (CLIPS rules): a capacity, clearance or obstruction issue." .
+
+# defined classes: the reasoner puts things in these from what they relate to (OWL 2 RL: intersection and someValuesFrom)
+ort:LoadedPallet a owl:Class ; rdfs:label "loaded pallet" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( ort:Pallet [ a owl:Restriction ; owl:onProperty ort:supports ; owl:someValuesFrom ort:Load ] ) ] .
+ort:OccupiedSlot a owl:Class ; rdfs:subClassOf ort:RackSlot ; rdfs:label "occupied slot" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( ort:RackSlot [ a owl:Restriction ; owl:onProperty ort:holds ; owl:someValuesFrom ort:Load ] ) ] .
+ort:RackedLoad a owl:Class ; rdfs:subClassOf ort:Load ; rdfs:label "racked load" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( ort:Load [ a owl:Restriction ; owl:onProperty ort:storedIn ; owl:someValuesFrom ort:Rack ] ) ] .
+ort:FloorLoad a owl:Class ; rdfs:subClassOf ort:Load ; rdfs:label "floor load" ; skos:altLabel "floor-stored load" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( ort:Load [ a owl:Restriction ; owl:onProperty ort:on ; owl:someValuesFrom ort:Pallet ] ) ] .
+ort:FireProtectionElement a owl:Class ; rdfs:subClassOf ort:MEPElement ; rdfs:label "fire protection element" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( ort:MEPElement [ a owl:Restriction ; owl:onProperty ort:partOf ; owl:someValuesFrom ort:FireProtectionSystem ] ) ] .
+
+# ---------------------------------------------------------------- object properties
+ort:partOf a owl:ObjectProperty, owl:TransitiveProperty ; owl:inverseOf ort:hasPart ; rdfs:label "part of" .
+ort:hasPart a owl:ObjectProperty, owl:TransitiveProperty ; rdfs:label "has part" .
+ort:locatedIn a owl:ObjectProperty, owl:TransitiveProperty ; owl:inverseOf ort:contains ; rdfs:label "located in" .
+ort:contains a owl:ObjectProperty, owl:TransitiveProperty ; rdfs:label "contains" .
+ort:storedIn a owl:ObjectProperty ; rdfs:subPropertyOf ort:locatedIn ; rdfs:domain ort:Load ; rdfs:range ort:Rack ; rdfs:label "stored in" .
+ort:inSlot a owl:ObjectProperty ; owl:inverseOf ort:holds ; rdfs:domain ort:Load ; rdfs:range ort:RackSlot ; rdfs:label "in slot" .
+ort:holds a owl:ObjectProperty ; rdfs:label "holds" .
+ort:slotOf a owl:ObjectProperty ; rdfs:subPropertyOf ort:partOf ; rdfs:domain ort:RackSlot ; rdfs:range ort:Rack ; rdfs:label "slot of" .
+ort:on a owl:ObjectProperty ; owl:inverseOf ort:supports ; rdfs:range ort:Pallet ; rdfs:label "on" ; rdfs:comment "A load standing on a pallet." .
+ort:supports a owl:ObjectProperty ; rdfs:label "supports" .
+ort:inAisle a owl:ObjectProperty ; rdfs:subPropertyOf ort:locatedIn ; rdfs:range ort:Aisle ; rdfs:label "in aisle" .
+ort:accessedFrom a owl:ObjectProperty ; rdfs:range ort:Aisle ; rdfs:label "accessed from" ; rdfs:comment "The aisle a rack face or a load is picked from." .
+ort:over a owl:ObjectProperty ; owl:inverseOf ort:under ; rdfs:label "over" ; rdfs:comment "Overhead of, in plan (an MEP element over an aisle, rack or load)." .
+ort:under a owl:ObjectProperty ; rdfs:label "under" .
+ort:adjacentTo a owl:ObjectProperty, owl:SymmetricProperty ; rdfs:label "adjacent to" ; rdfs:comment "Within 1 ft." .
+ort:connectsTo a owl:ObjectProperty, owl:SymmetricProperty ; rdfs:label "connects to" .
+ort:hangsFrom a owl:ObjectProperty ; owl:inverseOf ort:carries ; rdfs:label "hangs from" .
+ort:carries a owl:ObjectProperty ; rdfs:label "carries" ; rdfs:comment "A hanger carries the element it holds." .
+ort:serves a owl:ObjectProperty ; rdfs:label "serves" .
+ort:between a owl:ObjectProperty ; rdfs:domain ort:Aisle ; rdfs:label "between" .
+ort:nearestDoor a owl:ObjectProperty ; rdfs:range ort:Door ; rdfs:label "nearest door" .
+ort:about a owl:ObjectProperty ; rdfs:domain ort:Finding ; rdfs:label "about" .
+ort:involves a owl:ObjectProperty ; rdfs:domain ort:Finding ; rdfs:label "involves" .
+
+# ---------------------------------------------------------------- data properties (feet unless named otherwise)
+ort:id a owl:DatatypeProperty ; rdfs:range xsd:string .
+ort:className a owl:DatatypeProperty ; rdfs:range xsd:string ; rdfs:comment "The segmentation's class name (rack, load, pipe ...)." .
+ort:confidence a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:xFt a owl:DatatypeProperty ; rdfs:range xsd:decimal ; rdfs:comment "Centroid x on the plan (ft)." .
+ort:yFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:bottomFt a owl:DatatypeProperty ; rdfs:range xsd:decimal ; rdfs:comment "Underside, above the floor (ft)." .
+ort:topFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:heightFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:lengthFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:widthFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:volumeCuFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:areaSqFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:runLengthFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:nominalSize a owl:DatatypeProperty ; rdfs:range xsd:string .
+ort:bay a owl:DatatypeProperty ; rdfs:range xsd:integer .
+ort:level a owl:DatatypeProperty ; rdfs:range xsd:integer ; rdfs:comment "Rack level, 1 = floor level." .
+ort:side a owl:DatatypeProperty ; rdfs:range xsd:string .
+ort:position a owl:DatatypeProperty ; rdfs:range xsd:integer .
+ort:occupied a owl:DatatypeProperty ; rdfs:range xsd:boolean .
+ort:slotsTotal a owl:DatatypeProperty ; rdfs:range xsd:integer .
+ort:slotsOccupied a owl:DatatypeProperty ; rdfs:range xsd:integer .
+ort:utilization a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:clearanceFt a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+ort:travelFt a owl:DatatypeProperty ; rdfs:range xsd:decimal ; rdfs:comment "Approximate walking distance to the nearest door along aisles (ft)." .
+ort:severity a owl:DatatypeProperty ; rdfs:range xsd:string .
+ort:rule a owl:DatatypeProperty ; rdfs:range xsd:string .
+ort:message a owl:DatatypeProperty ; rdfs:range xsd:string .
