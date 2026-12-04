@@ -76,7 +76,7 @@ The page also shows the model in 3-D. Its own tools: whats_in_view (what the use
 
 const SHORT_PROMPT = `
 
-Answer format: the first line is the direct answer in one plain sentence of at most 25 words (yes/no first when the question is yes/no). Then, only if it helps, up to three short lines of supporting detail. Name each object by its id (R2, C14, M7) the first time it matters: the page numbers those ids and points at them in the 3-D model, so do not describe where they are on screen.`
+Answer format: the first line is the direct answer in one plain sentence of at most 25 words (yes/no first when the question is yes/no); when the question asks several things, that line answers each of them ("337 crates in all; R2 holds 104"), and one query can often get them all. Then, only if it helps, up to three short lines of supporting detail. Name each object by its id (R2, C14, M7) the first time it matters: the page numbers those ids and points at them in the 3-D model, so do not describe where they are on screen.`
 
 /** "what am I looking at", "take me to R2", "will a 10 x 8 x 12 box fit": questions only the page can answer. */
 export function pageIntent(q: string): 'view' | 'route' | 'fit' | 'clash' | null {
