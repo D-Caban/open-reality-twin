@@ -11,7 +11,7 @@ import { SpatialIndex } from '../nav/SpatialIndex'
 import { NavHud, NavSettingsPanel, NavToolbar } from '../nav/NavToolbar'
 import { ViewCube } from '../nav/ViewCube'
 import { PointLayer } from '../viewer/PointLayer'
-import type { ColourMode, VoxelModel } from '../viewer/VoxelModel'
+import type { ColourMode, Lighting, RenderMode, VoxelModel } from '../viewer/VoxelModel'
 import { ftIn } from '../lib/units'
 
 /** Index payloads: segmented objects (point cloud) as is, scene-graph objects (voxel model) offset. */
@@ -26,6 +26,7 @@ const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location
 const BASE_DPR = LOW ? 1 : Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.75)
 const MOVING_DPR = BASE_DPR > 1.2 ? 1 : Math.max(0.6, BASE_DPR * 0.75)
 const IDLE_MS = 250
+const PREFS_KEY = 'ort.navigation.v1'
 
 export type ViewerProps = {
   cloud: PlyCloud | null
@@ -39,6 +40,8 @@ export type ViewerProps = {
   section: { on: boolean; min: number; max: number }
   /** sun shadows (off for weak GPUs / very large models) */
   shadows: boolean
+  /** voxel model: rasterised greedy chunks, or ray-marched through the 3-D texture */
+  renderMode: RenderMode
   /** selected segmented object (point cloud) */
   selectedSeg: number | null
   /** selected scene objects (voxel model) */
@@ -99,6 +102,7 @@ type WorldProps = ViewerProps & {
   onController: (ctl: NavigationController | null) => void
   ctlRef: React.RefObject<NavigationController | null>
   readout: React.RefObject<HTMLDivElement | null>
+  pivotDot: React.RefObject<HTMLDivElement | null>
 }
 
 function World(props: WorldProps) {
@@ -115,6 +119,8 @@ function World(props: WorldProps) {
     invalidate()
   }, [gl, invalidate])
   const idleTimer = useRef<number>(0)
+  const lighting = useRef<Lighting | null>(null)
+  const sectionRange = useRef<[number, number] | null>(null)
 
   // ------------------------------------------------------------ controller
   useEffect(() => {
@@ -160,6 +166,15 @@ function World(props: WorldProps) {
         }
         const ms = (performance.now() - t0) / n
         return { ms, triangles: gl.info.render.triangles, calls: gl.info.render.calls, pixels: gl.domElement.width * gl.domElement.height, geometryMB: gl.info.memory }
+      },
+      /** render now and read one canvas pixel (CSS px from the canvas' top left): rendering tests */
+      pixel: (x: number, y: number) => {
+        gl.render(scene, camera)
+        const ctx = gl.getContext()
+        const px = new Uint8Array(4)
+        const k = gl.getPixelRatio()
+        ctx.readPixels(Math.round(x * k), Math.round(gl.domElement.height - y * k), 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, px)
+        return Array.from(px)
       },
       /** hide / show drawn geometry without touching navigation (software-WebGL tests) */
       setDrawn: (on: boolean) => {
@@ -216,8 +231,10 @@ function World(props: WorldProps) {
     planes[0].constant = section.on ? -section.min : 1e9
     planes[1].constant = section.on ? section.max : 1e9
     if (built.index) built.index.clipY = section.on ? [section.min, section.max] : null
+    sectionRange.current = section.on ? [section.min, section.max] : null
+    if (voxels && lighting.current) voxels.setLighting(lighting.current, sectionRange.current)
     refresh(true)
-  }, [section.on, section.min, section.max, planes, built, refresh])
+  }, [section.on, section.min, section.max, planes, built, refresh, voxels])
 
   // ------------------------------------------------------------ point layer
   const layer = useMemo(() => {
@@ -263,6 +280,7 @@ function World(props: WorldProps) {
   }, [voxels, scene, planes, refresh])
   useEffect(() => { if (voxels) { voxels.mesh.visible = props.showModel; refresh(true) } }, [voxels, props.showModel, refresh])
   useEffect(() => { if (voxels) { voxels.edges = props.edges; refresh() } }, [voxels, props.edges, refresh])
+  useEffect(() => { if (voxels) { voxels.setMode(props.renderMode); refresh(true) } }, [voxels, props.renderMode, refresh])
   useEffect(() => {
     if (!voxels) return
     const hb = props.highlightBoxes
@@ -300,7 +318,17 @@ function World(props: WorldProps) {
     sun.shadow.bias = -0.0004
     sun.shadow.normalBias = Math.max(0.02, (voxels?.voxelSize ?? 0.05) * 0.6)
     sun.shadow.radius = 3
+    sun.shadow.camera.layers.enable(1) // ray-marched mode: the hidden chunk meshes still cast onto the ground
     group.add(sun, sun.target)
+    const hemi = group.children[0] as THREE.HemisphereLight
+    lighting.current = {
+      sunDir: sun.position.clone().sub(sun.target.position).normalize(),
+      sunColor: sun.color.clone().multiplyScalar(sun.intensity),
+      sky: hemi.color.clone().multiplyScalar(hemi.intensity),
+      ground: hemi.groundColor.clone().multiplyScalar(hemi.intensity),
+      shadows: props.shadows,
+    }
+    if (voxels) voxels.setLighting(lighting.current, sectionRange.current)
     const ground = new THREE.Mesh(
       new THREE.CircleGeometry(R * 12, 64),
       new THREE.MeshStandardMaterial({ color: sky ? 0x8f8b80 : 0x1a2129, roughness: 0.96 }),
@@ -340,6 +368,20 @@ function World(props: WorldProps) {
     const dt = now - lastFrame.current > 200 ? 1 / 60 : frameDt
     lastFrame.current = now
     ctl.update(dt)
+    // the white pivot dot (orbit drags, a freshly set pivot)
+    const dot = props.pivotDot.current
+    if (dot) {
+      const show = ctl.pivotVisible()
+      if (show) {
+        const v = ctl.pivot.clone().project(camera)
+        const r = gl.domElement.getBoundingClientRect()
+        const host = dot.parentElement!.getBoundingClientRect()
+        dot.style.transform = `translate(${r.left - host.left + ((v.x + 1) / 2) * r.width}px, ${r.top - host.top + ((1 - v.y) / 2) * r.height}px)`
+        if (v.z > 1) dot.style.display = 'none'
+        else dot.style.display = 'block'
+        if (now < ctl.pivotFlashUntil) window.setTimeout(() => invalidate(), ctl.pivotFlashUntil - now + 20)
+      } else dot.style.display = 'none'
+    }
     const moving = now - lastMove.current < IDLE_MS
     layer?.setLod(moving)
     const want = moving ? MOVING_DPR : BASE_DPR
@@ -388,6 +430,7 @@ function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; 
 export function SceneViewer(props: ViewerProps) {
   const ctlRef = useRef<NavigationController | null>(null)
   const readout = useRef<HTMLDivElement>(null)
+  const pivotDot = useRef<HTMLDivElement>(null)
   const [ctl, setCtl] = useState<NavigationController | null>(null)
   const [tool, setTool] = useState<Tool>('orbit')
   const [settings, setSettings] = useState<NavSettings | null>(null)
@@ -401,6 +444,11 @@ export function SceneViewer(props: ViewerProps) {
   const onController = useCallback((c: NavigationController | null) => {
     setCtl(c)
     if (!c) return
+    // this browser's saved navigation preferences (mouse scheme, speeds, eye height …)
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? 'null')
+      if (saved && typeof saved === 'object') c.setSettings(saved)
+    } catch { /* storage unavailable: defaults */ }
     setTool(c.tool)
     setSettings(c.settings)
     const prevTool = c.hooks.onToolChange
@@ -409,13 +457,20 @@ export function SceneViewer(props: ViewerProps) {
     c.hooks.onToolChange = (t) => { prevTool?.(t); setTool(t) }
     c.hooks.onChange = () => {
       prevChange?.()
-      if (c.settings !== last) { last = c.settings; setSettings(c.settings) }
+      if (c.settings !== last) {
+        last = c.settings
+        setSettings(c.settings)
+        // preferences only: gravity / free movement are situational and start fresh each visit
+        const { gravity: _g, freeMove: _f, ...prefs } = c.settings
+        void _g; void _f
+        try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch { /* not saved */ }
+      }
     }
   }, [])
 
   const empty = !props.cloud && !props.voxels
   return (
-    <div className={`viewer tool-${tool}`}>
+    <div className={`viewer tool-${tool} scheme-${settings?.mouseScheme ?? 'navisworks'}`}>
       <Canvas
         shadows
         frameloop="demand"
@@ -430,7 +485,7 @@ export function SceneViewer(props: ViewerProps) {
           gl.shadowMap.autoUpdate = false // redrawn on scene changes only (see refresh)
         }}
       >
-        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} />
+        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
       </Canvas>
       {empty ? null : (
@@ -440,6 +495,7 @@ export function SceneViewer(props: ViewerProps) {
           {settingsOpen && settings ? <NavSettingsPanel ctl={ctl} settings={settings} onClose={() => setSettingsOpen(false)} /> : null}
           {settings ? <NavHud ctl={ctl} tool={tool} settings={settings} /> : null}
           <div className="viewer-readout" ref={readout} />
+          <div className="pivot-dot" ref={pivotDot} aria-hidden="true" />
         </>
       )}
     </div>

@@ -1,6 +1,6 @@
 /** Vertical navigation toolbar (right edge), the walk / fly HUD and the navigation settings panel. */
 import { useState, type ReactNode } from 'react'
-import { DEFAULT_SETTINGS, TOOL_KEYS, type NavSettings, type NavigationController, type Tool } from './NavigationController'
+import { DEFAULT_SETTINGS, TOOL_KEYS, type MouseScheme, type NavSettings, type NavigationController, type Tool, type WalkMouse, type WalkWheel } from './NavigationController'
 import { ftIn, ftPerS, M_PER_FT } from '../lib/units'
 
 const S = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' } as const
@@ -86,7 +86,7 @@ export const TOOLS: ToolInfo[] = [
   { tool: 'zoom', name: 'Zoom', key: TOOL_KEYS.zoom, help: 'Drag up / down to zoom toward the point you grab · wheel zooms in every tool' },
   { tool: 'zoomWindow', name: 'Zoom Window', key: TOOL_KEYS.zoomWindow, help: 'Drag a rectangle; the view frames what is inside it' },
   { tool: 'fit', name: 'Fit to View', key: 'F', help: 'Frame the selection, or the whole model' },
-  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · WASD / arrows · drag to look · walls and columns stop you' },
+  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · left drag forward to walk, sideways to turn (or WASD) · middle drag rises · walls and columns stop you' },
   { tool: 'fly', name: 'Fly', key: TOOL_KEYS.fly, help: 'WASD / arrows · Q / E down / up · drag to look · Shift boosts' },
   { tool: 'lookAround', name: 'Look Around', key: TOOL_KEYS.lookAround, help: 'Turn your head without moving · Backspace returns to the starting view' },
   { tool: 'lookAt', name: 'Look At', key: TOOL_KEYS.lookAt, help: 'Click a point to turn toward it; it becomes the orbit pivot' },
@@ -130,7 +130,7 @@ export function NavToolbar({ ctl, tool, onOpenSettings, settingsOpen }: BarProps
       >
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">{ICONS.settings}</svg>
       </button>
-      {tip ? (
+      {tip && !(settingsOpen && tip.info.name === 'Settings') ? (
         <div className="nav-tip" role="tooltip" style={{ top: tip.y }}>
           <div className="nav-tip-head">
             <strong>{tip.info.name}</strong>
@@ -166,6 +166,42 @@ function Toggle({ label, checked, onChange, hint }: { label: string; checked: bo
   )
 }
 
+/** What each button does, per scheme (shown in settings). */
+export const SCHEME_HELP: Record<MouseScheme, [string, string][]> = {
+  navisworks: [
+    ['Left drag', 'the active tool (Orbit, Pan, Zoom …)'],
+    ['Middle drag', 'pan · Shift + middle: orbit'],
+    ['Right drag', 'orbit'],
+    ['Wheel', 'zoom toward the cursor'],
+    ['Walk: left drag', 'push forward to walk, pull back to reverse, sideways to turn'],
+    ['Walk: middle drag', 'push forward to rise, back to sink, sideways to sidestep'],
+    ['Walk: wheel', 'tilt the view up / down'],
+  ],
+  revizto: [
+    ['Click', 'select · double-click: zoom to it'],
+    ['Left drag', 'orbit around the point you pressed (white dot)'],
+    ['Right / middle drag', 'pan'],
+    ['Wheel', 'zoom toward the cursor'],
+    ['Walk', 'WASD / arrows to move, drag to look'],
+    ['Walk: wheel', 'step forward / back'],
+  ],
+}
+
+function Seg<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  return (
+    <div className="nav-seg">
+      <span>{label}</span>
+      <div role="radiogroup" aria-label={label}>
+        {options.map(([v, text]) => (
+          <button key={v} type="button" role="radio" aria-checked={value === v} data-value={v} className={value === v ? 'on' : ''} onClick={() => onChange(v)}>
+            {text}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export function NavSettingsPanel({ ctl, settings: s, onClose }: SettingsProps) {
   const set = (p: Partial<NavSettings>) => ctl?.setSettings(p)
   const fly = s.flySpeed > 0 ? s.flySpeed : ctl?.modelSpeed() ?? 4
@@ -175,6 +211,14 @@ export function NavSettingsPanel({ ctl, settings: s, onClose }: SettingsProps) {
         <strong>Navigation</strong>
         <button type="button" className="ghost" onClick={onClose} aria-label="Close settings">×</button>
       </div>
+      <Seg<MouseScheme> label="Mouse controls" value={s.mouseScheme} options={[['navisworks', 'Navisworks'], ['revizto', 'Revizto']]} onChange={(v) => ctl?.setScheme(v)} />
+      <dl className="nav-scheme-help">
+        {SCHEME_HELP[s.mouseScheme].map(([k, v]) => (
+          <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+        ))}
+      </dl>
+      <Seg<WalkMouse> label="Walk / fly mouse" value={s.walkMouse} options={[['drive', 'Drag to move'], ['look', 'Drag to look']]} onChange={(v) => set({ walkMouse: v })} />
+      <Seg<WalkWheel> label="Walk / fly wheel" value={s.walkWheel} options={[['tilt', 'Tilt'], ['step', 'Step'], ['speed', 'Speed']]} onChange={(v) => set({ walkWheel: v })} />
       <Slider label="Orbit sensitivity" value={s.orbitSensitivity * 1000} min={1} max={15} step={0.5} show={`${(s.orbitSensitivity / DEFAULT_SETTINGS.orbitSensitivity).toFixed(1)}×`} onChange={(v) => set({ orbitSensitivity: v / 1000 })} />
       <Slider label="Look sensitivity" value={s.lookSensitivity * 1000} min={0.5} max={8} step={0.1} show={`${(s.lookSensitivity / DEFAULT_SETTINGS.lookSensitivity).toFixed(1)}×`} onChange={(v) => set({ lookSensitivity: v / 1000 })} />
       <Slider label="Wheel zoom step" value={s.zoomStep * 100} min={4} max={30} step={1} show={`${Math.round(s.zoomStep * 100)} %`} onChange={(v) => set({ zoomStep: v / 100 })} />
@@ -213,13 +257,18 @@ export function NavHud({ ctl, tool, settings: s }: HudProps) {
           <span>{ftPerS(speed)}</span>
           <button type="button" className={`chip${s.gravity ? ' on' : ''}`} onClick={() => ctl?.setSettings({ gravity: !s.gravity, freeMove: s.gravity ? s.freeMove : false })}>Gravity</button>
           <button type="button" className={`chip${s.collision ? ' on' : ''}`} onClick={() => ctl?.setSettings({ collision: !s.collision })}>Collision</button>
-          <span className="nav-hud-keys">WASD / arrows · drag to look · Shift run · wheel speed{!s.gravity && s.freeMove ? ' · Space up · C down' : ''}</span>
+          <span className="nav-hud-keys">
+            {s.walkMouse === 'drive' ? 'Left drag: push to walk, sideways to turn · middle drag: rise · right drag: look' : 'WASD / arrows · drag to look'}
+            {' · '}{s.walkWheel === 'tilt' ? 'wheel tilts' : s.walkWheel === 'step' ? 'wheel steps' : 'wheel speed'} · Shift run{!s.gravity && s.freeMove ? ' · Space up · C down' : ''}
+          </span>
         </>
       ) : tool === 'fly' ? (
         <>
           <span>{ftPerS(speed)}</span>
           <button type="button" className={`chip${s.flyCollision ? ' on' : ''}`} onClick={() => ctl?.setSettings({ flyCollision: !s.flyCollision })}>Collision</button>
-          <span className="nav-hud-keys">WASD / arrows · Q / E down / up · drag to look · Shift boost · wheel speed</span>
+          <span className="nav-hud-keys">
+            {s.walkMouse === 'drive' ? 'Left drag: push to fly, sideways to turn · middle drag: rise · ' : 'drag to look · '}WASD · Q / E down / up · Shift boost
+          </span>
         </>
       ) : (
         <>

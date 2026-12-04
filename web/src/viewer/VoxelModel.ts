@@ -228,6 +228,143 @@ const EDGE_LINES = /* glsl */ `
   }
 `
 
+/** Ray marching: the model is one box; each pixel walks the grid (8-cell bricks skipped when empty). */
+const RAY_VERT = /* glsl */ `
+  out vec3 vObj;
+  void main() {
+    vObj = position;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+  }
+`
+const RAY_FRAG = /* glsl */ `
+  precision highp float;
+  precision highp sampler3D;
+  uniform sampler3D uVox;
+  uniform sampler3D uBricks;
+  uniform vec3 uDimsF;
+  uniform vec3 uCamObj;
+  uniform vec3 uSunObj;        // towards the sun, grid space (normalised)
+  uniform vec3 uSunColor;      // colour * intensity
+  uniform vec3 uSkyColor;      // hemisphere sky * intensity
+  uniform vec3 uGroundColor;   // hemisphere ground * intensity
+  uniform float uShadows;
+  uniform float uEdge;
+  uniform vec4 uRowY;          // world y = dot( uRowY, vec4( p, 1 ) )
+  uniform vec2 uSection;       // world y range kept
+  uniform mat3 uNormalToWorld;
+  uniform vec3 fogColor;
+  uniform float fogNear;
+  uniform float fogFar;
+  uniform mat4 projectionMatrix;
+  uniform mat4 modelMatrix;
+  in vec3 vObj;
+  layout( location = 0 ) out highp vec4 outColor;
+  #define gl_FragColor outColor
+  #define B 8.0
+  #define INV_PI 0.3183098861837907
+  ivec3 D;
+  vec4 vxAt( ivec3 p ) {
+    if ( any( lessThan( p, ivec3( 0 ) ) ) || any( greaterThanEqual( p, D ) ) ) return vec4( 0.0 );
+    return texelFetch( uVox, p, 0 );
+  }
+  bool kept( vec3 c ) { float y = dot( uRowY, vec4( c, 1.0 ) ); return y >= uSection.x && y <= uSection.y; }
+  float vxOcc( ivec3 p ) { return vxAt( p ).a > 0.5 && kept( vec3( p ) + 0.5 ) ? 1.0 : 0.0; }
+  bool brickEmpty( ivec3 b ) { return texelFetch( uBricks, b, 0 ).r < 0.5; }
+  // walk the grid from t0: returns t of the first occupied cell (or -1), its cell and entry axis
+  float march( vec3 ro, vec3 rd, float t0, float t1, int maxIt, out ivec3 hitCell, out int axis ) {
+    vec3 inv = 1.0 / max( abs( rd ), vec3( 1e-6 ) ) * sign( rd + vec3( 1e-12 ) );
+    float t = t0;
+    axis = -1;
+    for ( int i = 0; i < maxIt; i++ ) {
+      if ( t > t1 ) break;
+      vec3 p = ro + rd * ( t + 1e-4 );
+      ivec3 c = ivec3( floor( p ) );
+      ivec3 b = ivec3( floor( p / B ) );
+      float size = 1.0;
+      vec3 lo = vec3( c );
+      if ( brickEmpty( b ) ) { size = B; lo = vec3( b ) * B; }
+      else if ( vxOcc( c ) > 0.5 ) { hitCell = c; return t; }
+      // jump to the exit of this cell (or empty brick)
+      vec3 hi = lo + size;
+      vec3 tx = ( mix( lo, hi, step( 0.0, rd ) ) - ro ) * inv;
+      float tn = min( tx.x, min( tx.y, tx.z ) );
+      axis = tn == tx.x ? 0 : tn == tx.y ? 1 : 2;
+      t = max( tn, t + 1e-4 );
+    }
+    return -1.0;
+  }
+  void main() {
+    D = ivec3( uDimsF );
+    vec3 ro = uCamObj;
+    vec3 rd = normalize( vObj - uCamObj );
+    vec3 inv = 1.0 / max( abs( rd ), vec3( 1e-6 ) ) * sign( rd + vec3( 1e-12 ) );
+    vec3 ta = ( vec3( 0.0 ) - ro ) * inv, tb = ( uDimsF - ro ) * inv;
+    vec3 tmin = min( ta, tb ), tmax = max( ta, tb );
+    float t0 = max( max( tmin.x, max( tmin.y, tmin.z ) ), 0.0 );
+    float t1 = min( tmax.x, min( tmax.y, tmax.z ) );
+    if ( t1 < t0 ) discard;
+    ivec3 cell; int axis;
+    float t = march( ro, rd, t0, t1, 768, cell, axis );
+    if ( t < 0.0 ) discard;
+    // the face the ray entered through
+    if ( axis < 0 ) { vec3 d = abs( ro + rd * t - ( vec3( cell ) + 0.5 ) ); axis = d.x > d.y && d.x > d.z ? 0 : d.y > d.z ? 1 : 2; }
+    vec3 n = vec3( 0.0 ); n[ axis ] = -sign( rd[ axis ] );
+    ivec3 N = ivec3( n );
+    vec3 hp = ro + rd * t;
+    vec4 vx = vxAt( cell );
+    vec3 albedo = pow( vx.rgb, vec3( 2.2 ) );
+    // ambient occlusion (as in the raster path)
+    ivec3 eu = axis == 0 ? ivec3( 0, 1, 0 ) : axis == 1 ? ivec3( 0, 0, 1 ) : ivec3( 1, 0, 0 );
+    ivec3 ew = axis == 0 ? ivec3( 0, 0, 1 ) : axis == 1 ? ivec3( 1, 0, 0 ) : ivec3( 0, 1, 0 );
+    ivec3 f = cell + N;
+    float su0 = vxOcc( f - eu ), su1 = vxOcc( f + eu ), sw0 = vxOcc( f - ew ), sw1 = vxOcc( f + ew );
+    float c00 = vxOcc( f - eu - ew ), c10 = vxOcc( f + eu - ew ), c11 = vxOcc( f + eu + ew ), c01 = vxOcc( f - eu + ew );
+    vec4 lvl = vec4(
+      su0 * sw0 > 0.5 ? 0.0 : 3.0 - ( su0 + sw0 + c00 ), su1 * sw0 > 0.5 ? 0.0 : 3.0 - ( su1 + sw0 + c10 ),
+      su1 * sw1 > 0.5 ? 0.0 : 3.0 - ( su1 + sw1 + c11 ), su0 * sw1 > 0.5 ? 0.0 : 3.0 - ( su0 + sw1 + c01 ) );
+    vec4 ao4 = vec4( 0.45 ) + lvl * 0.1833;
+    vec3 lp = hp - vec3( cell );
+    float tu = clamp( dot( lp, vec3( eu ) ), 0.0, 1.0 ), tw = clamp( dot( lp, vec3( ew ) ), 0.0, 1.0 );
+    float ao = mix( mix( ao4.x, ao4.y, tu ), mix( ao4.w, ao4.z, tu ), tw );
+    // edge lines
+    {
+      vec3 inPlane = 1.0 - abs( n );
+      vec3 fw = fwidth( hp );
+      vec3 d = abs( fract( hp ) - 0.5 );
+      float e = max( max( d.x * inPlane.x, d.y * inPlane.y ), d.z * inPlane.z );
+      float px = max( max( fw.x * inPlane.x, fw.y * inPlane.y ), fw.z * inPlane.z );
+      float line = smoothstep( 0.5 - max( px, 0.015 ), 0.5, e ) * ( 1.0 - smoothstep( 0.12, 0.3, px ) );
+      albedo *= 1.0 - 0.16 * line * uEdge;
+    }
+    // light: hemisphere sky + sun, the sun blocked by a second march toward it
+    vec3 nw = normalize( uNormalToWorld * n );
+    vec3 hemi = mix( uGroundColor, uSkyColor, nw.y * 0.5 + 0.5 );
+    float ndl = max( dot( nw, normalize( uNormalToWorld * uSunObj ) ), 0.0 );
+    float lit = 1.0;
+    if ( uShadows > 0.5 && ndl > 0.0 ) {
+      vec3 so = hp + n * 0.01;
+      vec3 sinv = 1.0 / max( abs( uSunObj ), vec3( 1e-6 ) ) * sign( uSunObj + vec3( 1e-12 ) );
+      vec3 sa = ( vec3( 0.0 ) - so ) * sinv, sb = ( uDimsF - so ) * sinv;
+      float s1 = min( max( sa.x, sb.x ), min( max( sa.y, sb.y ), max( sa.z, sb.z ) ) );
+      ivec3 sc; int sax;
+      if ( march( so, uSunObj, 0.0, s1, 256, sc, sax ) >= 0.0 ) lit = 0.0;
+    }
+    vec3 col = albedo * INV_PI * ( hemi * ao + uSunColor * ndl * lit * mix( 0.6, 1.0, ao ) );
+    // depth, so points, overlays and the ground composite correctly
+    vec4 clip = projectionMatrix * viewMatrix * modelMatrix * vec4( hp, 1.0 );
+    gl_FragDepth = ( clip.z / clip.w ) * 0.5 + 0.5;
+    vec3 view = ( viewMatrix * modelMatrix * vec4( hp, 1.0 ) ).xyz;
+    float fogF = smoothstep( fogNear, fogFar, length( view ) );
+    gl_FragColor = vec4( col, 1.0 );
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogF );
+  }
+`
+
+export type RenderMode = 'raster' | 'raymarch'
+export type Lighting = { sunDir: THREE.Vector3; sunColor: THREE.Color; sky: THREE.Color; ground: THREE.Color; shadows: boolean }
+
 export class VoxelModel {
   readonly payload: VoxelPayload
   /** the drawn model: a group of chunk meshes (name: voxel-model) */
@@ -247,8 +384,13 @@ export class VoxelModel {
   readonly volumetric: boolean
   readonly stats: { quads: number; chunks: number; buildMs: number; textureMB: number }
   private edgeUniform = { value: 1 }
-  private dims: number[]
+  readonly dims: number[]
   private tex: THREE.Data3DTexture | null = null
+  private bricks: THREE.Data3DTexture | null = null
+  private rayMesh: THREE.Mesh | null = null
+  private rayMat: THREE.ShaderMaterial | null = null
+  private chunkMeshes: THREE.Mesh[] = []
+  mode: RenderMode = 'raster'
   private texData: Uint8Array | null = null
   // fallback (per-face) buffers
   private vVox: Uint32Array | null = null
@@ -342,7 +484,9 @@ export class VoxelModel {
         const m = new THREE.Mesh(geo, mat)
         m.castShadow = m.receiveShadow = true
         group.add(m)
+        this.chunkMeshes.push(m)
       }
+      this.buildRayMarcher(occ, group, dimsU)
     } else {
       quads = this.buildFaces(occ, group, mat)
     }
@@ -361,6 +505,85 @@ export class VoxelModel {
     this.material = mat
     this.mesh = group
     this.stats = { quads, chunks: group.children.length, buildMs: performance.now() - t0, textureMB: this.texData ? this.texData.byteLength / 1048576 : 0 }
+  }
+
+  /** One box drawn with the ray-marching shader, plus an 8-cell brick map for skipping empty space. */
+  private buildRayMarcher(occ: Uint8Array, group: THREE.Group, dimsU: { value: THREE.Vector3 }) {
+    const [X, Y, Z] = this.dims
+    const bx = Math.ceil(X / 8), by = Math.ceil(Y / 8), bz = Math.ceil(Z / 8)
+    const bd = new Uint8Array(bx * by * bz)
+    for (let k = 0; k < Z; k++) for (let j = 0; j < Y; j++) for (let i = 0; i < X; i++) {
+      if (occ[(k * Y + j) * X + i]) bd[((k >> 3) * by + (j >> 3)) * bx + (i >> 3)] = 255
+    }
+    const bricks = new THREE.Data3DTexture(bd, bx, by, bz)
+    bricks.format = THREE.RedFormat
+    bricks.type = THREE.UnsignedByteType
+    bricks.minFilter = bricks.magFilter = THREE.NearestFilter
+    bricks.unpackAlignment = 1
+    bricks.needsUpdate = true
+    this.bricks = bricks
+    const rowY = new THREE.Vector4()
+    const e = this.matrix.elements
+    rowY.set(e[1], e[5], e[9], e[13])
+    const n3 = new THREE.Matrix3().setFromMatrix4(this.matrix).invert().transpose()
+    const mat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: RAY_VERT,
+      fragmentShader: RAY_FRAG,
+      side: THREE.BackSide, // so the camera can be inside the model's box
+      fog: true,
+      uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
+        uVox: { value: this.tex }, uBricks: { value: bricks }, uDimsF: dimsU,
+        uCamObj: { value: new THREE.Vector3() }, uSunObj: { value: new THREE.Vector3(0, 0, 1) },
+        uSunColor: { value: new THREE.Color(2, 1.9, 1.7) }, uSkyColor: { value: new THREE.Color(0.9, 0.95, 1) },
+        uGroundColor: { value: new THREE.Color(0.5, 0.48, 0.44) }, uShadows: { value: 1 }, uEdge: this.edgeUniform,
+        uRowY: { value: rowY }, uSection: { value: new THREE.Vector2(-1e9, 1e9) }, uNormalToWorld: { value: n3 },
+      }]),
+    })
+    // merge() clones values: keep the shared ones shared
+    mat.uniforms.uVox.value = this.tex
+    mat.uniforms.uBricks.value = bricks
+    mat.uniforms.uDimsF = dimsU
+    mat.uniforms.uEdge = this.edgeUniform
+    const box = new THREE.BoxGeometry(X, Y, Z).translate(X / 2, Y / 2, Z / 2)
+    const mesh = new THREE.Mesh(box, mat)
+    mesh.name = 'voxel-raymarch'
+    mesh.frustumCulled = false
+    mesh.visible = false
+    const inv = new THREE.Matrix4()
+    mesh.onBeforeRender = (_r, _s, camera) => {
+      inv.copy(this.matrix).invert()
+      mat.uniforms.uCamObj.value.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(inv)
+    }
+    group.add(mesh)
+    this.rayMesh = mesh
+    this.rayMat = mat
+  }
+
+  /** raster: draw the greedy chunks; raymarch: draw one box, the chunks only cast the ground's shadow. */
+  setMode(mode: RenderMode) {
+    if (!this.rayMesh) return
+    this.mode = mode
+    this.rayMesh.visible = mode === 'raymarch'
+    // layer 1: seen by the sun's shadow camera only (see SceneViewer)
+    for (const m of this.chunkMeshes) m.layers.set(mode === 'raymarch' ? 1 : 0)
+  }
+
+  get canRaymarch() {
+    return !!this.rayMesh
+  }
+
+  /** Sun, sky and section for the ray-marching shader (the raster path uses three's lights). */
+  setLighting(l: Lighting, section: [number, number] | null) {
+    const u = this.rayMat?.uniforms
+    if (!u) return
+    const inv3 = new THREE.Matrix3().setFromMatrix4(this.matrix).invert()
+    u.uSunObj.value.copy(l.sunDir).applyMatrix3(inv3).normalize()
+    u.uSunColor.value.copy(l.sunColor)
+    u.uSkyColor.value.copy(l.sky)
+    u.uGroundColor.value.copy(l.ground)
+    u.uShadows.value = l.shadows ? 1 : 0
+    u.uSection.value.set(section ? section[0] : -1e9, section ? section[1] : 1e9)
   }
 
   /** Fallback for grids too big for a 3-D texture: one quad per exposed face, AO per vertex. */
@@ -514,6 +737,8 @@ export class VoxelModel {
   dispose() {
     this.mesh.traverse((o) => { if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose() })
     this.material.dispose()
+    this.rayMat?.dispose()
+    this.bricks?.dispose()
     this.tex?.dispose()
   }
 }

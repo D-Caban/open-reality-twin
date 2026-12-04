@@ -536,6 +536,147 @@ def t_toolbar(pg):
     return ", ".join(n.split(" (")[0] for n in names)
 
 
+@check("Navisworks walk mouse: left drag pushes forward to walk and sideways to turn; middle drag rises; wheel tilts")
+def t_walk_drive(pg):
+    pg.evaluate("() => window.__nav.ctl.setScheme('navisworks')")
+    pose(pg, *INSIDE)
+    set_tool(pg, "7")
+    settle(pg)
+    cx, cy = centre(pg)
+    s0 = state(pg)
+    # hold the left button and push the mouse forward: keep walking while held
+    pg.mouse.move(cx, cy)
+    pg.mouse.down()
+    pg.mouse.move(cx, cy - 120, steps=6)
+    pg.wait_for_timeout(1500)
+    pg.mouse.up()
+    pg.wait_for_timeout(150)
+    s1 = state(pg)
+    moved = dist(s0["position"], s1["position"])
+    assert moved > 0.4 and s1["position"][0] > s0["position"][0] + 0.3, f"drive moved {moved:.2f} m"
+    assert angle_deg(s0["forward"], s1["forward"]) < 2, "pushing straight forward should not turn"
+    assert abs(s1["position"][1] - s0["position"][1]) < 0.05, "walking stays at eye height"
+    # sideways: turn in place
+    pg.mouse.move(cx, cy)
+    pg.mouse.down()
+    pg.mouse.move(cx + 160, cy, steps=6)
+    pg.wait_for_timeout(1000)
+    pg.mouse.up()
+    pg.wait_for_timeout(150)
+    s2 = state(pg)
+    turned = angle_deg(s1["forward"], s2["forward"])
+    assert turned > 10 and dist(s1["position"], s2["position"]) < 0.2, f"turned {turned:.0f}°"
+    # middle drag forward: rise (gravity turns off so you stay up)
+    y0 = s2["position"][1]
+    drag(pg, cx, cy, cx, cy - 120, button="middle")
+    s3 = state(pg)
+    assert s3["position"][1] > y0 + 0.5 and s3["settings"]["gravity"] is False, f"rose {s3['position'][1] - y0:.2f} m"
+    # wheel up: look up a little, no movement
+    pg.mouse.move(cx, cy)
+    pg.mouse.wheel(0, -300)
+    pg.wait_for_timeout(300)
+    s4 = state(pg)
+    assert s4["forward"][1] > s3["forward"][1] + 0.05 and dist(s3["position"], s4["position"]) < 1e-6, "wheel did not tilt"
+    hud = pg.locator(".nav-hud").inner_text()
+    assert "push to walk" in hud, hud
+    pg.evaluate("() => window.__nav.ctl.setSettings({ gravity: true, freeMove: false })")
+    pg.evaluate("() => window.__nav.ctl.setTool('orbit')")
+    return f"push forward walked {moved:.2f} m, sideways turned {turned:.0f}°, middle drag rose {s3['position'][1] - y0:.2f} m, wheel tilted"
+
+
+@check("Revizto: click selects, left drag orbits the pressed point (white dot), right drag pans, wheel zooms")
+def t_revizto(pg):
+    pg.evaluate("() => window.__nav.ctl.setTool('orbit')")
+    pg.locator('[data-tool="settings"]').click()
+    pg.locator('.nav-seg [data-value="revizto"]').click()
+    help_text = pg.locator(".nav-scheme-help").inner_text()
+    pg.locator('[data-tool="settings"]').click()
+    assert "white dot" in help_text, help_text
+    assert state(pg)["settings"]["mouseScheme"] == "revizto" and state(pg)["settings"]["walkMouse"] == "look"
+    pose(pg, *OVERVIEW)
+    cx, cy = centre(pg)
+    x, y = cx - 90, cy + 50
+    hit = pick(pg, x, y)
+    # left drag from that point: it becomes the pivot, shown as a dot, and stays put on screen
+    pg.mouse.move(x, y)
+    pg.mouse.down()
+    for k in range(1, 13):
+        pg.mouse.move(x + 15 * k, y + 3 * k)
+    dot_visible = pg.locator(".pivot-dot").is_visible()
+    box = pg.locator(".pivot-dot").bounding_box()
+    pg.mouse.up()
+    pg.wait_for_timeout(100)
+    piv = state(pg)["pivot"]
+    assert dist(piv, hit["p"]) < 0.05, "pivot is not the pressed point"
+    assert dot_visible, "no pivot dot while orbiting"
+    p = project(pg, piv)
+    assert math.hypot(p[0] - x, p[1] - y) < 3, f"pressed point moved on screen {p[:2]} vs {(x, y)}"
+    assert math.hypot(box["x"] + box["width"] / 2 - x, box["y"] + box["height"] / 2 - y) < 4, "dot is not on the pivot"
+    # a click on an object selects it
+    pg.evaluate("() => window.__nav.ctl.hooks.onSelect(null, {shift:false, ctrl:false})")
+    pg.wait_for_timeout(150)
+    target = next(((cx + dx, cy + dy) for dy in range(-150, 151, 25) for dx in range(-300, 301, 25)
+                   if (h := pick(pg, cx + dx, cy + dy)) and h["payload"] >= (1 << 24)), None)
+    assert target, "no object under the sampled pixels"
+    pg.mouse.click(*target)
+    pg.wait_for_timeout(200)
+    sel = pg.evaluate("() => !!window.__nav.ctl.hooks.selectionBounds()")
+    assert sel, "click did not select"
+    # right drag pans: orientation unchanged
+    s0 = state(pg)
+    drag(pg, cx, cy, cx + 150, cy + 60, button="right")
+    s1 = state(pg)
+    assert max(abs(a - b) for a, b in zip(s0["quaternion"], s1["quaternion"])) < 1e-9 and dist(s0["position"], s1["position"]) > 1, "right drag did not pan"
+    # wheel zooms toward the cursor
+    d0 = dist(s1["position"], hit["p"])
+    pg.mouse.move(x, y)
+    for _ in range(3):
+        pg.mouse.wheel(0, -100)
+    pg.wait_for_timeout(700)
+    assert dist(state(pg)["position"], hit["p"]) < d0, "wheel did not zoom in"
+    # the choice is remembered in this browser
+    saved = pg.evaluate("() => JSON.parse(localStorage.getItem('ort.navigation.v1') || '{}').mouseScheme")
+    assert saved == "revizto", saved
+    pg.evaluate("() => window.__nav.ctl.setScheme('navisworks')")
+    return f"pivot = pressed point, dot shown, drift {math.hypot(p[0] - x, p[1] - y):.1f}px; click selected: {sel}; right drag panned; saved"
+
+
+@check("Ray-marched mode draws the same model from one box, and navigation still works on it")
+def t_raymarch(pg):
+    pose(pg, *OVERVIEW)
+    pg.evaluate("() => window.__nav.setDrawn(true)")
+    box = canvas_box(pg)
+    # sample model pixels in both modes and compare colours
+    pts = []
+    for dx in range(-240, 241, 60):
+        for dy in range(-90, 91, 45):
+            h = pick(pg, box["x"] + box["width"] / 2 + dx, box["y"] + box["height"] / 2 + dy)
+            if h:
+                pts.append((box["width"] / 2 + dx, box["height"] / 2 + dy))
+    assert len(pts) >= 10, "too few model pixels"
+    raster = [pg.evaluate("([x, y]) => window.__nav.pixel(x, y)", list(p)) for p in pts]
+    pg.locator(".chip", has_text="Ray-marched").click()
+    pg.wait_for_timeout(500)
+    tris = pg.evaluate("() => window.__nav.bench(1).triangles")
+    ray = [pg.evaluate("([x, y]) => window.__nav.pixel(x, y)", list(p)) for p in pts]
+    diffs = [max(abs(a[i] - b[i]) for i in range(3)) for a, b in zip(raster, ray)]
+    close = sum(d < 40 for d in diffs) / len(diffs)
+    assert tris < 1000, f"{tris} triangles in ray-marched mode"
+    assert close >= 0.8, f"only {close:.0%} of sampled pixels match the raster image ({diffs})"
+    # navigation reads the spatial index, so walking and picking are unchanged
+    pg.evaluate("() => window.__nav.setDrawn(false)")
+    pose(pg, *INSIDE)
+    set_tool(pg, "7")
+    settle(pg)
+    p0 = state(pg)["position"]
+    hold_key(pg, "w", 800)
+    assert dist(p0, state(pg)["position"]) > 0.3, "walk did not move in ray-marched mode"
+    pg.evaluate("() => window.__nav.setDrawn(true)")
+    pg.locator(".chip", has_text="Ray-marched").click()
+    pg.evaluate("() => { window.__nav.ctl.setTool('orbit'); window.__nav.setDrawn(false) }")
+    return f"{tris} triangles; {close:.0%} of {len(pts)} model pixels match the raster colours (median diff {sorted(diffs)[len(diffs) // 2]})"
+
+
 @check("Large scene: index build, picking and collision stay fast")
 def t_large(pg):
     r = pg.evaluate("""() => {
@@ -588,7 +729,8 @@ def main() -> int:
         # (screenshots show it again) to keep frames fast.
         pg.evaluate("() => window.__nav.setDrawn(false)")
         for t in [t_toolbar, t_orbit, t_orbit_axes, t_pivot_click, t_pan, t_zoom_cursor, t_zoom_window, t_fit, t_walk,
-                  t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick, t_large]:
+                  t_walk_collision, t_walk_rack, t_fly, t_look_around, t_look_at, t_viewcube, t_switch, t_dblclick,
+                  t_walk_drive, t_revizto, t_raymarch, t_large]:
             t(pg)
         b.close()
     width = max(len(n) for n, _, _ in results)

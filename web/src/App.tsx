@@ -29,6 +29,7 @@ import {
   sceneToWorld,
   VoxelModel,
   type ColourMode,
+  type RenderMode,
   type SceneDoc,
   type VoxelPayload,
 } from './viewer/VoxelModel'
@@ -73,6 +74,7 @@ export default function App() {
   const [colourMode, setColourMode] = useState<ColourMode>('materials')
   const [edges, setEdges] = useState(true)
   const [sky, setSky] = useState(true)
+  const [renderMode, setRenderMode] = useState<RenderMode>(() => (new URLSearchParams(window.location.search).get('render') === 'raymarch' ? 'raymarch' : 'raster'))
   const [shadows, setShadows] = useState(() => new URLSearchParams(window.location.search).get('quality') !== 'low')
   const [section, setSection] = useState<{ on: boolean; min: number; max: number }>({ on: false, min: 0, max: 1 })
   const [question, setQuestion] = useState('')
@@ -545,6 +547,9 @@ export default function App() {
                   <button type="button" className={`chip${sky ? ' on' : ''}`} onClick={() => setSky((v) => !v)}>Sky</button>
                   <button type="button" className={`chip${edges ? ' on' : ''}`} disabled={!voxels} onClick={() => setEdges((v) => !v)}>Voxel edges</button>
                   <button type="button" className={`chip${shadows ? ' on' : ''}`} onClick={() => setShadows((v) => !v)}>Shadows</button>
+                  <button type="button" className={`chip${renderMode === 'raymarch' ? ' on' : ''}`} disabled={!voxels?.canRaymarch}
+                    title="Draw the voxel model by ray marching through the voxel grid (one box, no model triangles) instead of merged triangles. Compare the fps readout while moving."
+                    onClick={() => setRenderMode((m) => (m === 'raymarch' ? 'raster' : 'raymarch'))}>Ray-marched</button>
                 </div>
                 {voxels ? (
                   <div className="seg-row" role="radiogroup" aria-label="Colour">
@@ -721,6 +726,7 @@ export default function App() {
               sky={sky}
               section={section}
               shadows={shadows}
+              renderMode={renderMode}
               selectedSeg={selectedSegIndex >= 0 ? selectedSegIndex : null}
               selectedScene={selectedScene}
               systemColour={systemColour}

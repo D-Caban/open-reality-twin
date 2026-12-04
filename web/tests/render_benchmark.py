@@ -1,4 +1,4 @@
-"""Render cost of the sample warehouse at three camera poses: volumetric renderer vs per-face meshes.
+"""Render cost of the sample warehouse at three camera poses: merged chunks, ray marching and per-face meshes.
 
     cd web && npm run build && npx vite preview --port 4173 &
     python tests/render_benchmark.py
@@ -35,8 +35,10 @@ def run(pw, query):
 if __name__ == "__main__":
     with sync_playwright() as pw:
         vol = run(pw, "")
+        ray = run(pw, "&render=raymarch")
         faces = run(pw, "&voxels=faces")
-    print(json.dumps({"volumetric": vol, "per_face": faces}, indent=1))
+    print(json.dumps({"volumetric": vol, "raymarch": ray, "per_face": faces}, indent=1))
+    print("pose       per-face tris  merged tris  ray-marched tris | software ms: per-face  merged  ray-marched")
     for pose in POSES:
-        print(f"{pose:9s} triangles {faces[pose]['triangles']:>9,} -> {vol[pose]['triangles']:>7,}   "
-              f"software ms {faces[pose]['ms']:>7} -> {vol[pose]['ms']:>6}")
+        print(f"{pose:9s} {faces[pose]['triangles']:>14,} {vol[pose]['triangles']:>12,} {ray[pose]['triangles']:>17,} |"
+              f" {faces[pose]['ms']:>20} {vol[pose]['ms']:>7} {ray[pose]['ms']:>12}")

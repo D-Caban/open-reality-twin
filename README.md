@@ -110,6 +110,21 @@ Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787` (a build served 
 | Look Around | `9` | turn in place; Backspace returns to the starting view |
 | Look At | `0` | click a point: the camera turns to face it and it becomes the pivot |
 
+**Mouse controls** (gear → Mouse controls; saved in the browser):
+
+| | Navisworks (default) | Revizto |
+|---|---|---|
+| Left drag | the active tool | orbit around the point you pressed (a white dot marks it) |
+| Click | tool-specific (Select selects, Orbit sets the pivot) | select |
+| Middle drag | pan (Shift: orbit) | pan |
+| Right drag | orbit | pan |
+| Wheel | zoom toward the cursor | zoom toward the cursor |
+| Walk / Fly: left drag | **drive**: push forward to walk (further = faster), pull back to reverse, sideways to turn | look around |
+| Walk / Fly: middle drag | push forward to rise, back to sink, sideways to sidestep (gravity turns off) | look around |
+| Walk / Fly: wheel | tilt the view | step forward / back |
+
+The walk mouse (drive / look) and wheel (tilt / step / speed) can also be set on their own. WASD / arrows work in both.
+
 Everywhere: the wheel zooms toward the cursor and stops before it enters geometry; right-drag orbits, middle-drag pans;
 `Esc` cancels a drag (the camera goes back) or leaves Walk / Fly / Look Around for Orbit; Home / the ViewCube's house returns
 to the home view (right-click it to set the current view as Home). Switching tools never moves the camera, except that Walk
@@ -132,8 +147,15 @@ texture. Frames are drawn on demand (nothing is drawn while the camera is still)
 when the scene changes, and the pixel ratio drops while the camera moves. The readout at the top left shows fps while
 moving; `?voxels=faces` draws the old way for comparison, `?quality=low` turns off shadows and HiDPI.
 
-Sample warehouse (603k voxels): 2.12 M triangles per pass + the same again for shadows every frame → about 0.12 M
-triangles per frame (58 chunk draws, fewer when walking inside). `python tests/render_benchmark.py` measures it.
+**Ray-marched** (Display → Ray-marched, or `?render=raymarch`) removes the model's triangles altogether: the model is one
+box, and each pixel walks the voxel grid (empty 8×8×8 bricks skipped) to the first voxel, then marches again toward the
+sun for its shadow. The hidden chunk meshes still cast the model's shadow onto the ground.
+
+Sample warehouse (603k voxels), triangles per frame: 2.12 M per pass + the same again for shadows every frame (before)
+→ about 0.12 M merged (58 chunk draws, fewer inside) → 78 ray-marched. Which is faster depends on the GPU and the view:
+ray marching costs per pixel and per step, so it wins in overviews and costs more inside long aisles at high resolution
+(software rendering: 245 vs 339 ms overview, 758 vs 445 ms inside). Compare both on your machine with the fps readout.
+`python tests/render_benchmark.py` measures all three.
 
 Acceptance tests (headless Chromium, every tool driven with the mouse and keyboard):
 
