@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import * as THREE from 'three'
 import { SceneViewer, SCENE_BASE, type Pick, type ViewerApi } from './components/SceneViewer'
-import { SceneBrain, pageIntent, type Answer, type Mark, type PageTool } from './ask/engine'
+import { SceneBrain, fromServer, pageIntent, type Answer, type Mark, type PageTool } from './ask/engine'
 import { searchScene, type Hit } from './ask/search'
 import { checkLine } from './ask/verify'
 import { brief, refsIn, segments } from './ask/brief'
@@ -1024,8 +1024,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             local: (qq) => (intent === 'view' ? viewAnswer() : intent === 'fit' ? fitAnswer(qq) : intent === 'clash' ? clashAnswer() : null),
           })
         } else {
-          const r = await askScene(jobId!, text, history)
-          a = { text: r.answer, mode: 'server', tools: r.tools, ids: [...r.highlight.object_ids, ...r.highlight.part_ids], marks: [], server: r.highlight }
+          a = fromServer(await askScene(jobId!, text, history))
         }
         // the objects to point at: the answer's own list, else the ids it names, else a short list of what the tools touched
         const named = refsIn(a.text, (id) => sceneIndex.has(id))
@@ -1303,13 +1302,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     if (params.get('pickdemo') !== '1' || !jobId || result || busy) return
     void runSegment()
   }, [jobId, result, busy, runSegment])
-  // a model handed to the engine (Ask about this model): segment as soon as its points are in
-  const autoSegment = useRef(false)
-  useEffect(() => {
-    if (!autoSegment.current || !jobId || !cloud || result || busy) return
-    autoSegment.current = false
-    void runSegment()
-  }, [jobId, cloud, result, busy, runSegment])
 
   // ------------------------------------------------------------------ appended design models (BIM / CAD)
   /** the open scan's middle and floor: where a new model goes */
@@ -1472,7 +1464,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   useEffect(() => {
     if (!jobId || !apiOk || attachedFor.current !== jobId) return
     const t = window.setTimeout(() => {
-      void putAttached(jobId, designModels.filter((m) => !m.id.startsWith('local-'))
+      void putAttached(jobId, designModels.filter((m) => !m.id.startsWith('local-') && m.id !== jobId)
         .map((m) => ({ job_id: m.id, name: m.name, placement: { ...m.placement } }))).catch(() => { /* not saved */ })
     }, 800)
     return () => window.clearTimeout(t)
@@ -1584,25 +1576,60 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const kind = twinOn && twinAssets.length ? 'Digital twin' : splat ? 'Gaussian splats' : sceneDoc ? 'Voxel scene graph' : cloud ? 'Point cloud' : designModels.length ? '3D model' : null
   const baseName = (fileName ?? 'scene').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w -]+/g, '').trim() || 'scene'
   const labelSource = (id: string) => (corrections[id] ? 'corrected' : confirmed.includes(id) ? 'reviewed' : 'segmentation')
-  // a mesh opened on its own can go to the spatial engine as a scan: points -> voxels -> scene graph -> questions
-  // any model opened on its own (IFC, Revit, glTF…) can go to the spatial engine as a scan:
-  // points -> voxels -> scene graph -> questions. Meshes the engine reads go as they are; others are sent as glTF.
+  // any model opened on its own (IFC, Revit, glTF…) is segmented by its own elements on the engine (BIM path):
+  // each element keeps its IFC class and name, the engine voxelizes it and builds the scene graph the questions run on
   const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.placement.visible) ?? designModels[0] ?? null : null
   const analyzeModel = async (m: DesignModel) => {
-    const direct = m.file && ['.obj', '.stl', '.glb', '.gltf'].some((e) => m.file!.name.toLowerCase().endsWith(e))
-    let file = direct ? m.file! : null
-    if (!file) {
-      setBusy(`Preparing ${m.name} for the spatial engine…`)
-      try {
-        file = new File([await m.toGlb()], `${m.name.replace(/\.[a-z0-9]+$/i, '')}.glb`, { type: 'model/gltf-binary' })
-      } catch (err) {
-        setBusy(null)
-        setError(`Could not prepare ${m.name}: ${err instanceof Error ? err.message : String(err)}`)
-        return
+    const stage = (s: string) => { setBusy(s); setSegProgress({ active: true, stage: s, percent: null }) }
+    setError(null)
+    setThread([])
+    setHighlight(null)
+    stage(`Sending ${m.name} to the spatial engine…`)
+    try {
+      // the engine segments the model as it converted it: a model read in the browser, or shown in another unit,
+      // is converted (again) first so the scene graph and the model share one frame and scale
+      let model = m
+      const local = m.id.startsWith('local-')
+      if (local || m.placement.unit !== m.info.units) {
+        let id = m.id
+        if (local) {
+          if (!m.file) throw new Error(`${m.name} was read in the browser only. Open the file again with the spatial engine online.`)
+          id = await convertModel(m.file, { unit: m.placement.unit !== m.info.units ? m.placement.unit : null, onStage: stage })
+        } else await runConvert(m.id, m.placement.unit, stage)
+        const { glb, info } = await fetchModel<ModelInfo>(id)
+        model = new DesignModel(id, m.name, await parseGlb(glb), info)
+        model.file = m.file
+        setDesignModels((cur) => cur.map((x) => (x === m ? model : x)))
+        m.dispose()
       }
+      const res = await segmentJob(model.id, { method: 'bim' }, stage)
+      stage('Loading the scene graph and voxel model…')
+      const [doc, docFt, vox, know] = await Promise.all([
+        fetchScene<SceneDoc>(model.id).catch(() => null),
+        fetchScene<unknown>(model.id, 'ft').catch(() => null),
+        fetchVoxels<VoxelPayload>(model.id).catch(() => null),
+        fetchKnowledge<KnowledgeJson>(model.id),
+      ])
+      if (!doc) throw new Error('The engine segmented the model but its scene graph could not be read. Run Segment again.')
+      // the scene graph is in the model's own frame: the model goes back there, under its voxels
+      model.setPlacement({ x: 0, y: 0, z: 0, rot: 0, unit: model.info.units, visible: !vox })
+      bumpModels()
+      attachedFor.current = model.id
+      setJobId(model.id)
+      setResult(res)
+      setFileName((f) => f ?? model.name)
+      setSceneDoc(doc)
+      setSceneFt(docFt)
+      setVoxPayload(vox)
+      setKg(know ? new TripleStore(know) : null)
+      setShowModel(true)
+      setShowPoints(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(null)
+      setSegProgress({ active: false, stage: '', percent: null })
     }
-    autoSegment.current = true
-    void ingestFile(file)
   }
   const exportUSD = () => {
     if (!sceneDoc) return
@@ -1704,7 +1731,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     designModels.forEach((m, k) => { if (!m.voxel) voxelizeModel(k) })
   }
   const voxDone = Boolean(voxels) || designModels.some((m) => m.voxel)
-  const segRunning = segProgress.active || (autoSegment.current && !!busy)
+  const segRunning = segProgress.active
   const segCan = apiOk === true && (cloud ? !!jobId : !!analyzable)
   const voxNote = voxels ? `${fmtN(voxels.count)} voxels at ${inches(voxels.voxelSize)}`
     : designModels.find((m) => m.voxelStats) ? `${fmtN(designModels.find((m) => m.voxelStats)!.voxelStats!.voxels)} voxels` : cloud ? `${fmtN(cloud.count)} points to grid` : `${fmtN(designModels.reduce((a, m) => a + m.triangles, 0))} triangles to grid`
@@ -2748,6 +2775,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                           {rich(lead)}
                           {c ? <span className={`t-mark ${c.ok ? 'ok' : 'warn'}`} title={c.text} aria-label={c.text}>{c.ok ? '✓' : '⚠'}</span> : null}
                         </p>
+                        {latest && a.mode === 'server' && a.engine === 'rules' && a.note && !open ? <small className="t-note">{a.note}</small> : null}
                         {open ? (
                           <div className="t-more">
                             {more ? <p>{rich(more)}</p> : null}
@@ -2757,7 +2785,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                               </ol>
                             ) : null}
                             {c ? <small className={`t-check ${c.ok ? 'ok' : 'warn'}`}>{c.ok ? '✓ ' : '⚠ '}{c.text}</small> : null}
-                            <small>{a.mode === 'claude' ? 'Answered by Claude with the spatial tools' : a.mode === 'server' ? 'Answered by the seg3d engine' : 'Answered by the built-in spatial tools'}{a.note ? `. ${a.note}` : ''}</small>
+                            <small>{a.mode === 'claude' ? 'Answered by Claude with the spatial tools' : a.mode === 'server' ? (a.engine === 'claude' ? 'Answered by Claude on the spatial engine' : 'Answered by the spatial engine') : 'Answered by the built-in spatial tools'}{a.note ? `. ${a.note}` : ''}</small>
                           </div>
                         ) : null}
                         <div className="t-actions">

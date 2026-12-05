@@ -17,11 +17,36 @@
  */
 import { makeTools } from './tools.js'
 import { makeVoxelMind, type Mark } from './voxelmind.js'
-import { askScene, type AskHighlight, type ChatTurn } from '../lib/api'
+import { askScene, type AskHighlight, type AskResult, type ChatTurn } from '../lib/api'
 import { verify, type Check } from './verify'
+import { brief } from './brief'
 import { makeLocalMind } from './localmind'
 
 export type { Mark }
+
+/** Why the engine fell back from Claude to its rules, in words a person can act on. */
+export function fallbackNote(reason?: string): string | undefined {
+  if (!reason) return undefined
+  if (/credit balance/i.test(reason)) return 'Claude is off: the Anthropic account behind the engine is out of credits (add them at console.anthropic.com, Plans & Billing)'
+  if (/\b401\b|authentication|x-api-key|invalid api key/i.test(reason)) return "Claude is off: the engine's Anthropic API key was refused"
+  if (/\b(429|529)\b|overloaded|rate.?limit/i.test(reason)) return 'Claude is busy right now'
+  if (/model/i.test(reason) && /not.?found|\b404\b/i.test(reason)) return "Claude is off: the engine's model name was not found (set VOXELMIND_MODEL)"
+  return `Claude could not be reached (${reason.slice(0, 120)})`
+}
+
+/** An engine answer as the page shows it. */
+export function fromServer(r: AskResult): Answer {
+  const why = r.mode === 'rules' ? fallbackNote(r.fallback_reason) : undefined
+  // a question that asked two things comes back as one paragraph each: lead with the first sentence of each
+  const paras = r.answer.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean)
+  const parts = paras.length > 1 ? paras.map((p) => brief(p)) : null
+  const lead = parts ? parts.map((p) => p.lead).join(' ') : undefined
+  const text = parts ? [lead, parts.map((p) => p.more).filter(Boolean).join(' ')].filter(Boolean).join('\n') : r.answer
+  return {
+    text, lead, mode: 'server', engine: r.mode, tools: r.tools, ids: [...r.highlight.object_ids, ...r.highlight.part_ids], marks: [], server: r.highlight,
+    note: why ? `${why}; the engine's built-in rules answered` : undefined,
+  }
+}
 
 export type Answer = {
   text: string
@@ -34,6 +59,8 @@ export type Answer = {
   marks: Mark[]
   /** highlights from the server (scan frame) */
   server?: AskHighlight
+  /** a server answer: Claude on the engine, or the engine's rules */
+  engine?: 'claude' | 'rules'
   note?: string
   /** the verify step (Claude's answers) */
   check?: Check
@@ -151,8 +178,7 @@ export class SceneBrain {
     // 1. the API (it cannot see the page's view)
     if (opts.jobId && opts.apiOk && !opts.pageOnly) {
       try {
-        const r = await askScene(opts.jobId, q, history)
-        return { text: r.answer, mode: 'server', tools: r.tools, ids: [...r.highlight.object_ids, ...r.highlight.part_ids], marks: [], server: r.highlight }
+        return fromServer(await askScene(opts.jobId, q, history))
       } catch {
         /* fall through to the page */
       }
