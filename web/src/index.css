@@ -1094,3 +1094,22 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
 .kg-table td { padding: 0.25rem 0.45rem; border-top: 1px solid rgba(255, 255, 255, 0.06); white-space: nowrap; }
 .kg-link { background: none; padding: 0; color: #f2c27a; font: inherit; font-weight: 600; text-decoration: underline dotted; cursor: pointer; }
 .muted { color: var(--muted); }
+
+/* ---------------------------------------------------------------- appended design models */
+.model-card { display: grid; gap: 0.45rem; padding: 0.65rem; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 12px; background: rgba(255, 255, 255, 0.03); }
+.model-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.model-vis { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
+.model-vis strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem 0.6rem; }
+.model-grid label { display: grid; gap: 0.15rem; font-size: 0.8rem; color: var(--muted); }
+.model-grid input[type='number'], .model-grid select { width: 100%; min-width: 0; }
+.model-cats { list-style: none; margin: 0.3rem 0 0; padding: 0; display: grid; gap: 0.15rem; max-height: 12rem; overflow: auto; font-size: 0.85rem; }
+.model-cats li { display: flex; justify-content: space-between; gap: 0.6rem; }
+.model-cats b { font-variant-numeric: tabular-nums; font-weight: 500; }
+.props summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
+.props-list { max-height: 16rem; overflow: auto; margin-top: 0.35rem; font-size: 0.85rem; }
+.props-list dt { text-transform: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+.props-list dd { overflow-wrap: anywhere; }
+.facts dd.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; overflow-wrap: anywhere; }
+.muted-note.warn { color: #f2ad4c; }
+.muted-note.small-print { font-size: 0.78rem; }

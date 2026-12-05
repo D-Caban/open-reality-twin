@@ -13,6 +13,7 @@ import { ViewCube } from '../nav/ViewCube'
 import { PointLayer } from '../viewer/PointLayer'
 import type { ColourMode, Lighting, RenderMode, VoxelModel } from '../viewer/VoxelModel'
 import { ftIn } from '../lib/units'
+import { MODEL_BASE, MODEL_SPAN, modelPayload, type DesignModel } from '../viewer/DesignModel'
 
 /** What the App can ask of the viewer (analysis, capture, guided walks). */
 export type ViewerApi = {
@@ -26,11 +27,14 @@ export type ViewerApi = {
 
 export type Measure = { a: THREE.Vector3; b: THREE.Vector3 }
 
-/** Index payloads: segmented objects (point cloud) as is, scene-graph objects (voxel model) offset. */
+/** Index payloads: segmented objects (point cloud) as is, scene-graph objects (voxel model) offset, elements of
+ * appended design models (BIM / CAD) above MODEL_BASE. */
 export const SCENE_BASE = 1 << 24
-export type Pick = { kind: 'seg' | 'scene'; index: number } | null
+export type Pick = { kind: 'seg' | 'scene'; index: number; el?: undefined } | { kind: 'model'; index: number; el: number } | null
 export const decodePayload = (p: number): Pick =>
-  p < 0 ? null : p >= SCENE_BASE ? { kind: 'scene', index: p - SCENE_BASE } : { kind: 'seg', index: p }
+  p < 0 ? null
+    : p >= MODEL_BASE ? { kind: 'model', index: Math.floor((p - MODEL_BASE) / MODEL_SPAN), el: (p - MODEL_BASE) % MODEL_SPAN }
+      : p >= SCENE_BASE ? { kind: 'scene', index: p - SCENE_BASE } : { kind: 'seg', index: p }
 
 /** ?quality=low: one device pixel per CSS pixel (software rendering, tests, weak GPUs) */
 const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('quality') === 'low'
@@ -44,6 +48,12 @@ export type ViewerProps = {
   /** navigation toolbar shown (opened from the gear key on the left rail); default shown */
   toolsOpen?: boolean
   cloud: PlyCloud | null
+  /** appended design models (BIM / CAD / meshes), drawn with the scan */
+  models?: DesignModel[]
+  /** changes whenever a model's placement, visibility or opacity changes */
+  modelsRev?: number
+  /** the model element selected: model index and element index */
+  selectedModel?: { index: number; el: number } | null
   pointObjectIndex: Int32Array | null
   voxels: VoxelModel | null
   showPoints: boolean
@@ -93,13 +103,39 @@ export type ViewerProps = {
 
 type Built = { index: SpatialIndex | null; ms: number }
 
-function buildIndex(cloud: PlyCloud | null, showPoints: boolean, pointObjectIndex: Int32Array | null, voxels: VoxelModel | null, showModel: boolean): Built {
+function buildIndex(cloud: PlyCloud | null, showPoints: boolean, pointObjectIndex: Int32Array | null, voxels: VoxelModel | null, showModel: boolean,
+  models: DesignModel[] = []): Built {
   const t0 = performance.now()
   const useVox = voxels && showModel
   const useCloud = cloud && showPoints
-  if (!useVox && !useCloud) return { index: null, ms: 0 }
+  const shown = models.map((m, k) => ({ m, k })).filter(({ m }) => m.placement.visible && (m.parts.length || m.lines))
+  if (!useVox && !useCloud && !shown.length) return { index: null, ms: 0 }
   let index: SpatialIndex
-  if (useVox) {
+  if (shown.length) {
+    // design models join whatever else is shown: one index covering everything
+    const b = new THREE.Box3()
+    for (const { m } of shown) b.union(m.worldBox())
+    let cell = Math.min(0.5, Math.max(0.05, b.getSize(new THREE.Vector3()).length() / 600))
+    if (useVox) { b.union(voxels.bounds()); cell = Math.max(voxels.voxelSize, 0.05) }
+    if (useCloud) {
+      const cb = new THREE.Box3(new THREE.Vector3(...cloud.bbox.min), new THREE.Vector3(...cloud.bbox.max))
+      b.union(cb)
+      if (!useVox) cell = SpatialIndex.autoCell(cb, cloud.count)
+    }
+    index = new SpatialIndex(cell, b.min.clone().subScalar(cell * 4))
+    if (useVox) {
+      const pay = new Int32Array(voxels.count)
+      for (let v = 0; v < voxels.count; v++) pay[v] = voxels.obj[v] >= 0 ? SCENE_BASE + voxels.obj[v] : -1
+      index.addCubes(voxels.centres(), voxels.count, voxels.voxelSize, pay)
+    }
+    if (useCloud) index.addPositions(cloud.positions, cloud.count, pointObjectIndex ?? new Int32Array(cloud.count).fill(-1))
+    for (const { m, k } of shown) {
+      const { pos, el } = m.samples(cell * 0.7)
+      const pay = new Int32Array(el.length)
+      for (let i = 0; i < el.length; i++) pay[i] = modelPayload(k, el[i])
+      index.addPositions(pos, el.length, pay)
+    }
+  } else if (useVox) {
     const b = voxels.bounds()
     if (useCloud) b.expandByPoint(new THREE.Vector3(...cloud.bbox.min)).expandByPoint(new THREE.Vector3(...cloud.bbox.max))
     const cell = Math.max(voxels.voxelSize, 0.05)
@@ -145,6 +181,7 @@ type WorldProps = ViewerProps & {
 function World(props: WorldProps) {
   const { camera, gl, scene, invalidate, setDpr } = useThree()
   const { cloud, voxels, built, section, sky } = props
+  const models = props.models
   const live = useRef(props)
   live.current = props
   const lastMove = useRef(0)
@@ -240,8 +277,8 @@ function World(props: WorldProps) {
       },
       /** hide / show drawn geometry without touching navigation (software-WebGL tests) */
       setDrawn: (on: boolean) => {
-        for (const name of ['voxel-model', 'point-cloud']) {
-          const o = scene.getObjectByName(name)
+        const objs = [...['voxel-model', 'point-cloud'].map((n) => scene.getObjectByName(n)), ...scene.children.filter((c) => c.name.startsWith('design-model:'))]
+        for (const o of objs) {
           if (!o) continue
           if (!on) { o.userData.wasVisible = o.visible; o.visible = false } else if (o.userData.wasVisible !== undefined) o.visible = o.userData.wasVisible
         }
@@ -274,8 +311,11 @@ function World(props: WorldProps) {
     cam.near = Math.min(0.05, Math.max(0.01, diag / 20000))
     cam.far = Math.max(diag * 25, 500)
     cam.updateProjectionMatrix()
-    // a new model: frame it from the south-east, above, and make that Home
-    const key = `${b.min.toArray().map((v) => v.toFixed(1))}|${b.max.toArray().map((v) => v.toFixed(1))}`
+    // a new model: frame it from the south-east, above, and make that Home. Moving an appended design model
+    // does not re-frame (only a new scan, or the first model when nothing else is open)
+    const base = voxels ? voxels.bounds() : cloud ? new THREE.Box3(new THREE.Vector3(...cloud.bbox.min), new THREE.Vector3(...cloud.bbox.max)) : null
+    const boxKey = (x: THREE.Box3) => `${x.min.toArray().map((v) => v.toFixed(1))}|${x.max.toArray().map((v) => v.toFixed(1))}`
+    const key = base ? boxKey(base) : homeKey.current.startsWith('m:') ? homeKey.current : `m:${boxKey(b)}`
     if (key !== homeKey.current) {
       homeKey.current = key
       const ms = ctl.settings.transitionMs
@@ -287,6 +327,7 @@ function World(props: WorldProps) {
       ctl.setPivot(b.getCenter(new THREE.Vector3()))
     }
   }, [built, voxels, cloud, camera])
+  useEffect(() => { if (!models?.length && homeKey.current.startsWith('m:')) homeKey.current = '' }, [models])
 
   // ------------------------------------------------------------ fly to a search result / answer
   useEffect(() => {
@@ -381,6 +422,28 @@ function World(props: WorldProps) {
     voxels.paint(props.colourMode, props.systemColour, new Set(props.selectedScene), hl)
     refresh()
   }, [voxels, props.colourMode, props.systemColour, props.selectedScene, props.highlightBoxes, refresh])
+
+  // ------------------------------------------------------------ appended design models
+  useEffect(() => {
+    if (!models?.length) return
+    for (const m of models) {
+      m.setClipping(planes)
+      scene.add(m.group)
+    }
+    refresh(true)
+    return () => { for (const m of models) scene.remove(m.group) }
+  }, [models, scene, planes, refresh])
+  useEffect(() => {
+    if (!models?.length) return
+    for (const m of models) m.applyPlacement()
+    refresh(true)
+  }, [models, props.modelsRev, refresh])
+  const selModel = props.selectedModel ?? null
+  useEffect(() => {
+    if (!models?.length) return
+    models.forEach((m, k) => m.highlight(selModel && selModel.index === k ? selModel.el : null))
+    refresh()
+  }, [models, selModel, refresh])
 
   // ------------------------------------------------------------ environment: sky, sun, ground
   const bounds = built.index?.bounds ?? null
@@ -650,8 +713,9 @@ export function SceneViewer(props: ViewerProps) {
   const hoverFrame = useRef(0)
 
   const built = useMemo(
-    () => buildIndex(props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel),
-    [props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel],
+    () => buildIndex(props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel, props.models),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel, props.models, props.modelsRev],
   )
 
   const onController = useCallback((c: NavigationController | null) => {
@@ -695,7 +759,7 @@ export function SceneViewer(props: ViewerProps) {
     }
   }, [])
 
-  const empty = !props.cloud && !props.voxels
+  const empty = !props.cloud && !props.voxels && !props.models?.length
   return (
     <div className={`viewer tool-${tool} scheme-${settings?.mouseScheme ?? 'navisworks'}`}
       onPointerMove={(e) => {

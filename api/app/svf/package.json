@@ -1,0 +1,8 @@
+{
+  "name": "ort-svf",
+  "private": true,
+  "description": "Autodesk SVF (from APS Model Derivative) -> glTF + property data for app.aps",
+  "dependencies": {
+    "svf-utils": "8.0.0"
+  }
+}

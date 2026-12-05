@@ -91,8 +91,9 @@ const CHUNK = 4_000_000
 export async function uploadPly(
   file: File,
   onProgress?: (sent: number, total: number) => void,
+  kind: 'scan' | 'model' = 'scan',
 ): Promise<{ job_id: string; filename: string; bytes: number }> {
-  if (file.size <= CHUNK) {
+  if (file.size <= CHUNK && kind === 'scan') {
     const body = new FormData()
     body.append('file', file)
     const meta = await okJson<{ job_id: string; filename: string; bytes: number }>(await fetch(`${API_BASE}/jobs`, { method: 'POST', body }))
@@ -100,7 +101,7 @@ export async function uploadPly(
     return meta
   }
   const start = await okJson<{ job_id: string }>(await fetch(`${API_BASE}/jobs/upload`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: file.name, bytes: file.size }),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: file.name, bytes: file.size, kind }),
   }))
   for (let offset = 0; offset < file.size; offset += CHUNK) {
     const piece = file.slice(offset, Math.min(offset + CHUNK, file.size))
@@ -242,4 +243,74 @@ export async function fetchKnowledge<T>(jobId: string): Promise<T | null> {
   } catch {
     return null
   }
+}
+
+// ------------------------------------------------------------------ appended models (BIM / CAD / meshes)
+/** Model files the API reads: open formats natively; Revit, Navisworks, DWG & co. through Autodesk when set up. */
+export const MODEL_ACCEPT = [
+  '.ifc', '.ifczip', '.dxf', '.step', '.stp', '.iges', '.igs', '.3dm', '.fbx', '.dae', '.3ds', '.blend', '.obj', '.stl',
+  '.glb', '.gltf', '.3mf', '.x3d', '.off', '.ply',
+  '.rvt', '.rfa', '.nwd', '.nwc', '.dwg', '.dgn', '.skp', '.ipt', '.iam', '.f3d', '.sldprt', '.sldasm', '.catpart', '.catproduct',
+].join(',')
+/** extensions that are only ever models (a drop of one of these appends it to the open scan) */
+export const MODEL_ONLY = MODEL_ACCEPT.split(',').filter((e) => !['.obj', '.stl', '.glb', '.gltf', '.ply'].includes(e))
+
+export type ModelFormats = { native: string[]; autodesk: string[]; autodesk_enabled: boolean; names: Record<string, string>; units: string[] }
+
+export async function modelFormats(): Promise<ModelFormats> {
+  return okJson(await fetch(`${API_BASE}/models/formats`, { signal: AbortSignal.timeout(8000) }))
+}
+
+type ModelMeta = { job_id: string; status: string; stage?: string | null; error?: string | null }
+
+/** Upload a model and convert it on the API (glTF + element data); returns the model's job id. */
+export async function convertModel(
+  file: File,
+  opts: { unit?: string | null; onStage?: (stage: string) => void } = {},
+): Promise<string> {
+  const meta = await uploadPly(file, (sent, total) => opts.onStage?.(`Uploading ${file.name}: ${(sent / 1048576).toFixed(1)} of ${(total / 1048576).toFixed(1)} MB…`), 'model')
+  await runConvert(meta.job_id, opts.unit ?? null, opts.onStage)
+  return meta.job_id
+}
+
+export async function runConvert(jobId: string, unit: string | null, onStage?: (stage: string) => void): Promise<void> {
+  let failed: string | null = null
+  // the open request keeps the instance working (see segmentJob); progress comes from polling
+  void fetch(`${API_BASE}/jobs/${jobId}/convert?wait=true`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unit }),
+  }).then(async (res) => { if (!res.ok && res.status < 500) failed = await res.text() }).catch(() => { /* the poll decides */ })
+  for (;;) {
+    if (failed) {
+      let msg: string = failed
+      try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
+      throw new Error(msg)
+    }
+    await new Promise((r) => setTimeout(r, 1200))
+    const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
+    if (!poll.ok) throw new Error(await poll.text())
+    const meta: ModelMeta = await poll.json()
+    if (meta.status === 'failed') throw new Error(meta.error ?? 'Could not read the model')
+    if (meta.status === 'converted') return
+    onStage?.(meta.stage ? `${meta.stage.charAt(0).toUpperCase()}${meta.stage.slice(1)}…` : 'Reading the model…')
+  }
+}
+
+export async function fetchModel<T>(jobId: string): Promise<{ glb: ArrayBuffer; info: T }> {
+  const [g, j] = await Promise.all([fetch(`${API_BASE}/jobs/${jobId}/model.glb`), fetch(`${API_BASE}/jobs/${jobId}/model.json`)])
+  if (!g.ok) throw new Error(await g.text())
+  return { glb: await g.arrayBuffer(), info: await okJson<T>(j) }
+}
+
+export type AttachedModel = { job_id: string; name: string; placement: Record<string, unknown> }
+
+export async function getAttached(jobId: string): Promise<AttachedModel[]> {
+  const r = await fetch(`${API_BASE}/jobs/${jobId}/models`)
+  if (!r.ok) return []
+  return ((await r.json()) as { models: AttachedModel[] }).models ?? []
+}
+
+export async function putAttached(jobId: string, models: AttachedModel[]): Promise<void> {
+  await fetch(`${API_BASE}/jobs/${jobId}/models`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ models }),
+  })
 }
