@@ -847,11 +847,22 @@ class GenerateRequest(BaseModel):
     job_id: str | None = Field(None, pattern="^[a-f0-9]{12}$")
 
 
+def _generator():
+    """fal when FAL_KEY is set (paid, fastest); otherwise free public Hugging Face Spaces."""
+    from . import fal, hfspaces
+
+    if fal.enabled():
+        return fal
+    if hfspaces.enabled():
+        return hfspaces
+    return None
+
+
 def _generate_worker(job: Path | str, req: dict) -> None:
-    from . import fal
+    gen = _generator()
 
     job = Path(job)
-    _write_meta(job, status="running", stage="sending to fal", started_at=time.time(), error=None)
+    _write_meta(job, status="running", stage="starting", started_at=time.time(), error=None)
     try:
         last = [0.0]
 
@@ -860,7 +871,9 @@ def _generate_worker(job: Path | str, req: dict) -> None:
                 last[0] = time.time()
                 _write_meta(job, stage=stage)
 
-        info = fal.generate(job, progress, prompt=req.get("prompt"), image_data_url=req.get("image"),
+        if gen is None:
+            raise RuntimeError("no generator available")
+        info = gen.generate(job, progress, prompt=req.get("prompt"), image_data_url=req.get("image"),
                             quality=req.get("quality", "fast"),
                             height_m=(req["height_ft"] * 0.3048) if req.get("height_ft") else None,
                             name=req.get("name") or "Generated model")
@@ -877,10 +890,9 @@ def _generate_worker(job: Path | str, req: dict) -> None:
 def generate_model(req: GenerateRequest, wait: bool = False) -> dict[str, Any]:
     """A text prompt or a photo becomes a textured 3-D model (fal: Hunyuan 3D by default), stored as a model job
     (poll GET /jobs/{id} until `converted`, then GET model.glb / model.json like any appended model)."""
-    from . import fal
-
-    if not fal.enabled():
-        raise HTTPException(503, "Generative 3-D needs a fal API key on the server (FAL_KEY)")
+    if _generator() is None:
+        raise HTTPException(503, "Generative 3-D is not available on this server (install gradio_client for the free "
+                                 "Hugging Face route, or set FAL_KEY)")
     if not (req.prompt or req.image):
         raise HTTPException(400, "Give a prompt or a photo")
     if req.image and not req.image.startswith("data:image/"):

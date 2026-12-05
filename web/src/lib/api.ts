@@ -255,7 +255,7 @@ export const MODEL_ACCEPT = [
 /** extensions that are only ever models (a drop of one of these appends it to the open scan) */
 export const MODEL_ONLY = MODEL_ACCEPT.split(',').filter((e) => !['.obj', '.stl', '.glb', '.gltf', '.ply'].includes(e))
 
-export type ModelFormats = { native: string[]; autodesk: string[]; autodesk_enabled: boolean; names: Record<string, string>; units: string[]; generate_enabled?: boolean }
+export type ModelFormats = { native: string[]; autodesk: string[]; autodesk_enabled: boolean; names: Record<string, string>; units: string[]; generate_enabled?: boolean; generate_provider?: 'fal' | 'huggingface' | null }
 
 export async function modelFormats(): Promise<ModelFormats> {
   return okJson(await fetch(`${API_BASE}/models/formats`, { signal: AbortSignal.timeout(8000) }))
