@@ -27,6 +27,15 @@ import {
   segmentJob,
   uploadPly,
   UPLOAD_ACCEPT,
+  MODEL_ACCEPT,
+  MODEL_ONLY,
+  convertModel,
+  fetchModel,
+  getAttached,
+  putAttached,
+  modelFormats,
+  runConvert,
+  type ModelFormats,
   type AskResult,
   type Deliverables,
   type DocumentName,
@@ -37,6 +46,7 @@ import { orientSegObject, remapName } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
+import { DesignModel, LOCAL_MODEL_EXT, MODEL_BASE, MODEL_SPAN, parseGlb, parseLocalModel, UNIT_NAMES, type ModelInfo, type Placement } from './viewer/DesignModel'
 import {
   CLASS_COLOURS,
   remapMatrix,
@@ -50,7 +60,7 @@ import {
 } from './viewer/VoxelModel'
 
 type Mode = 'landing' | 'app'
-type Panel = 'scan' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'kg' | 'views' | 'points' | 'info'
+type Panel = 'scan' | 'models' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'kg' | 'views' | 'points' | 'info'
 type SavedView = { name: string; pos: number[]; quat: number[]; up: number[] }
 type FitInfo = {
   box: THREE.Box3; ok: boolean; clashes: { label: string; k?: number; cells: number }[]
@@ -190,6 +200,15 @@ export default function App() {
   const [review, setReview] = useState(false)
   const [includeView, setIncludeView] = useState(false)
   const [pins, setPins] = useState<Pin[]>([])
+  // appended design models (BIM / CAD / meshes)
+  const [designModels, setDesignModels] = useState<DesignModel[]>([])
+  const [modelsRev, setModelsRev] = useState(0)
+  const [selModel, setSelModel] = useState<{ index: number; el: number } | null>(null)
+  const [modelBusy, setModelBusy] = useState<string | null>(null)
+  const [modelErr, setModelErr] = useState<string | null>(null)
+  const [modelFmts, setModelFmts] = useState<ModelFormats | null>(null)
+  const modelInputRef = useRef<HTMLInputElement>(null)
+  const attachedFor = useRef<string | null>(null)
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
   const probeSink = useRef<((h: RayHit | null) => void) | null>(null)
   const onHover = useCallback((h: RayHit | null) => probeSink.current?.(h), [])
@@ -375,6 +394,10 @@ export default function App() {
   const selectionBoxes = useMemo(() => {
     const out: THREE.Box3[] = []
     if (selected) out.push(boxOf(selected))
+    if (selModel) {
+      const b = designModels[selModel.index]?.elementBox(selModel.el)
+      if (b) out.push(b)
+    }
     if (selectedScene.length <= 12) {
       for (const k of selectedScene) if (sceneBoxes[k]) out.push(sceneBoxes[k])
     } else {
@@ -384,23 +407,33 @@ export default function App() {
       if (!b.isEmpty()) out.push(b)
     }
     return out
-  }, [selected, selectedScene, sceneBoxes])
+    // modelsRev: the element box moves with its model
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, selectedScene, sceneBoxes, selModel, designModels, modelsRev])
 
   const objectBounds = useCallback(
     (pick: Pick) => {
       if (!pick) return null
       if (pick.kind === 'seg') return objects[pick.index] ? boxOf(objects[pick.index]) : null
+      if (pick.kind === 'model') return designModels[pick.index]?.elementBox(pick.el) ?? null
       return sceneBoxes[pick.index]?.clone() ?? null
     },
-    [objects, sceneBoxes],
+    [objects, sceneBoxes, designModels],
   )
 
   const onPick = useCallback(
     (pick: Pick, mods: { shift: boolean; ctrl: boolean }) => {
       if (!pick) {
-        if (!mods.shift) { setSelected(null); setSelectedScene([]) }
+        if (!mods.shift) { setSelected(null); setSelectedScene([]); setSelModel(null) }
         return
       }
+      if (pick.kind === 'model') {
+        setSelected(null)
+        setSelectedScene([])
+        setSelModel({ index: pick.index, el: pick.el })
+        return
+      }
+      setSelModel(null)
       if (pick.kind === 'seg') {
         setSelectedScene([])
         setSelected(objects[pick.index] ?? null)
@@ -429,13 +462,18 @@ export default function App() {
   // ------------------------------------------------------------------ the page's spatial tools
   const payloadInfo = useCallback((p: number): { label: string; id?: string; cls?: string; k?: number } => {
     if (p < 0) return { label: 'building shell (walls, floor, roof)', cls: 'building' }
+    if (p >= MODEL_BASE) {
+      const m = designModels[Math.floor((p - MODEL_BASE) / MODEL_SPAN)]
+      const e = m?.element((p - MODEL_BASE) % MODEL_SPAN)
+      return e ? { label: `${e.name}${e.category ? ` (${e.category})` : ''} · ${m!.name}`, cls: e.category || 'model element' } : { label: 'model element' }
+    }
     if (p >= SCENE_BASE) {
       const k = p - SCENE_BASE, o = sceneDoc?.objects[k]
       return o ? { label: `${o.id} ${nice(o.class)}`, id: o.id, cls: o.class, k } : { label: 'object' }
     }
     const sg = objects[p]
     return sg ? { label: `${sg.id} ${sg.label}`, id: sg.id, cls: sg.label } : { label: 'object' }
-  }, [sceneDoc, objects])
+  }, [sceneDoc, objects, designModels])
 
   /** What the view shows (Pts3D-LLM: rays through image patches -> 3-D points -> objects). */
   const viewReport = useCallback(() => {
@@ -980,6 +1018,9 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     setFit(null)
     setRoute(null)
     setPins([])
+    setSelModel(null)
+    setDesignModels((cur) => { cur.forEach((m) => m.dispose()); return [] })
+    attachedFor.current = null
   }
 
   // ------------------------------------------------------------------ loading
@@ -1027,10 +1068,17 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     (e: DragEvent) => {
       e.preventDefault()
       setDragOver(false)
-      const file = e.dataTransfer.files?.[0]
-      if (file) void ingestFile(file)
+      const files = [...(e.dataTransfer.files ?? [])]
+      if (!files.length) return
+      const ext = (f: File) => f.name.slice(f.name.lastIndexOf('.')).toLowerCase()
+      // BIM / CAD files are appended to whatever is open; scans replace it
+      const models = files.filter((f) => MODEL_ONLY.includes(ext(f)) || (mode === 'app' && (cloud || voxPayload || designModels.length) && ['.glb', '.gltf'].includes(ext(f))))
+      for (const f of models) void appendModelRef.current?.(f)
+      const scan = files.find((f) => !models.includes(f))
+      if (scan) void ingestFile(scan)
     },
-    [ingestFile],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ingestFile, mode, cloud, voxPayload, designModels.length],
   )
 
   const runSegment = useCallback(async () => {
@@ -1173,6 +1221,119 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     void runSegment()
   }, [jobId, result, busy, runSegment])
 
+  // ------------------------------------------------------------------ appended design models (BIM / CAD)
+  /** the open scan's middle and floor: where a new model goes */
+  const baseBox = useCallback((): THREE.Box3 | null => {
+    if (voxels) return voxels.bounds()
+    if (cloud) return new THREE.Box3(new THREE.Vector3(...cloud.bbox.min), new THREE.Vector3(...cloud.bbox.max))
+    return null
+  }, [voxels, cloud])
+  const bumpModels = () => setModelsRev((n) => n + 1)
+  const addModel = useCallback((m: DesignModel, placement?: Partial<Placement>) => {
+    if (placement) m.setPlacement(placement)
+    else {
+      const b = baseBox()
+      if (b && !b.isEmpty()) m.alignTo(b.getCenter(new THREE.Vector3()), voxels ? floorWorld : b.min.y)
+    }
+    setDesignModels((cur) => [...cur, m])
+    setMode('app')
+  }, [baseBox, voxels, floorWorld])
+
+  const appendModel = useCallback(async (file: File, unit?: string | null) => {
+    const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase()
+    setModelErr(null)
+    setPanel('models')
+    const local = async () => {
+      setModelBusy(`Reading ${file.name} in the browser…`)
+      const { root, info } = await parseLocalModel(file)
+      addModel(new DesignModel(`local-${Date.now().toString(36)}`, file.name, root, info))
+    }
+    try {
+      if (apiOk === false && LOCAL_MODEL_EXT.includes(ext)) return await local()
+      let id: string
+      try {
+        id = await convertModel(file, { unit, onStage: (st) => setModelBusy(st) })
+      } catch (err) {
+        // API unreachable: the browser reads glTF, OBJ, STL, FBX, Collada and 3MF itself
+        if (err instanceof TypeError && LOCAL_MODEL_EXT.includes(ext)) return await local()
+        throw err
+      }
+      setModelBusy(`Loading ${file.name}…`)
+      const { glb, info } = await fetchModel<ModelInfo>(id)
+      addModel(new DesignModel(id, file.name, await parseGlb(glb), info))
+    } catch (err) {
+      setModelErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setModelBusy(null)
+    }
+  }, [apiOk, addModel])
+  const appendModelRef = useRef(appendModel)
+  appendModelRef.current = appendModel
+
+  /** a wrong unit guess: read the file again with the right unit is not needed, the scale changes */
+  const placeModel = (k: number, p: Partial<Placement>) => {
+    designModels[k]?.setPlacement(p)
+    bumpModels()
+  }
+  const removeModel = (k: number) => {
+    const m = designModels[k]
+    if (!m) return
+    setSelModel(null)
+    setDesignModels((cur) => cur.filter((x) => x !== m))
+    m.dispose()
+  }
+  const reconvertModel = async (k: number, unit: string) => {
+    const m = designModels[k]
+    if (!m || m.id.startsWith('local-')) return
+    setModelBusy(`Reading ${m.name} again in ${UNIT_NAMES[unit] ?? unit}…`)
+    try {
+      await runConvert(m.id, unit, (st) => setModelBusy(st))
+      const { glb, info } = await fetchModel<ModelInfo>(m.id)
+      const next = new DesignModel(m.id, m.name, await parseGlb(glb), info)
+      next.setPlacement({ ...m.placement, unit: info.units })
+      setDesignModels((cur) => cur.map((x) => (x === m ? next : x)))
+      m.dispose()
+    } catch (err) {
+      setModelErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setModelBusy(null)
+    }
+  }
+
+  // formats the API reads (Autodesk ones only when it has APS credentials)
+  useEffect(() => {
+    if (panel !== 'models' || modelFmts || !apiOk) return
+    modelFormats().then(setModelFmts).catch(() => { /* offline: the browser readers still work */ })
+  }, [panel, modelFmts, apiOk])
+  // models saved with this scan come back with it
+  useEffect(() => {
+    if (!jobId || !apiOk || attachedFor.current === jobId) return
+    let live = true
+    const forJob = jobId
+    getAttached(forJob).then(async (list) => {
+      for (const a of list) {
+        if (!live) return
+        try {
+          const { glb, info } = await fetchModel<ModelInfo>(a.job_id)
+          if (!live) return
+          addModel(new DesignModel(a.job_id, a.name, await parseGlb(glb), info), a.placement as Partial<Placement>)
+        } catch { /* that model has expired on the server */ }
+      }
+    }).finally(() => { if (live) attachedFor.current = forJob })
+    return () => { live = false }
+  }, [jobId, apiOk, addModel])
+  // ... and are saved with it (placement included)
+  useEffect(() => {
+    if (!jobId || !apiOk || attachedFor.current !== jobId) return
+    const t = window.setTimeout(() => {
+      void putAttached(jobId, designModels.filter((m) => !m.id.startsWith('local-'))
+        .map((m) => ({ job_id: m.id, name: m.name, placement: { ...m.placement } }))).catch(() => { /* not saved */ })
+    }, 800)
+    return () => window.clearTimeout(t)
+  }, [jobId, apiOk, designModels, modelsRev])
+  const selEl = selModel ? designModels[selModel.index]?.element(selModel.el) ?? null : null
+  const selElModel = selModel ? designModels[selModel.index] ?? null : null
+
   // ------------------------------------------------------------------ panels
   const sceneClasses = useMemo(() => {
     const m = new Map<string, number>()
@@ -1220,10 +1381,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     listDeliverables(jobId).then((d) => { if (live) setDelivs(d) }).catch(() => { if (live) setDelivs(null) })
     return () => { live = false }
   }, [jobId, apiOk, sceneReady, result])
-  const hasModel = Boolean(cloud || voxels)
+  const hasModel = Boolean(cloud || voxels || designModels.length)
 
   const KEYS: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string }[] = [
     { id: 'scan', label: 'Scan & files', show: true, icon: <path d="M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3M8 9.5 12 7.5l4 2v5l-4 2-4-2zM8 9.5l4 2 4-2M12 11.5v5" /> },
+    { id: 'models', label: 'Models (BIM / CAD)', show: true, icon: <><path d="M4 20V9l8-5 8 5v11" /><path d="M9 20v-6h6v6M4 20h16" /><path d="M17 3v4M15 5h4" /></>, badge: designModels.length ? String(designModels.length) : undefined },
     { id: 'display', label: 'Display', show: hasModel, icon: <path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4" /> },
     { id: 'systems', label: 'MEP systems', show: Boolean(sceneDoc?.systems?.length), icon: <path d="M3 8h8a3 3 0 0 1 3 3v8M3 13h5a2 2 0 0 1 2 2v4M14 5h7M17.5 5v6M21 11h-7" />, badge: sceneDoc?.systems?.length ? String(sceneDoc.systems.length) : undefined },
     { id: 'objects', label: 'Objects', show: Boolean(sceneDoc || result), icon: <path d="M5 6h14M5 12h14M5 18h9" />, badge: sceneDoc ? String(sceneDoc.objects.length) : result ? String(result.object_count ?? 0) : undefined },
@@ -1232,10 +1394,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     { id: 'kg', label: 'Knowledge graph', show: Boolean(kg), icon: <><circle cx="6" cy="7" r="2.2" /><circle cx="18" cy="6" r="2.2" /><circle cx="12" cy="17" r="2.2" /><path d="M8 7.5l7.9-1.1M7.2 8.9l3.7 6.3M16.9 8l-3.8 7" /></>, badge: kg?.k.findings.length ? String(kg.k.findings.length) : undefined },
     { id: 'views', label: 'Saved views', show: Boolean(api && hasModel), icon: <><path d="M4 8h3l1.5-2h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>, badge: views.length ? String(views.length) : undefined },
     { id: 'points', label: 'Points (X, Y, Z)', show: Boolean(api && voxels), icon: <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11zM12 7.5v5M9.5 10h5" />, badge: pins.length ? String(pins.length) : undefined },
-    { id: 'info', label: 'Selection', show: Boolean(one || selected || selectedScene.length > 1), icon: <><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5M12 8v.01" /></> },
+    { id: 'info', label: 'Selection', show: Boolean(one || selected || selectedScene.length > 1 || selEl), icon: <><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5M12 8v.01" /></> },
   ]
   const canAsk = Boolean(brain || (jobId && apiOk))
-  const selLabel = one ? `${one.id} · ${one.class.replace('_', ' ')}` : selected ? `${selected.id} · ${selected.label}` : selectedScene.length > 1 ? `${selectedScene.length} objects` : null
+  const selLabel = one ? `${one.id} · ${one.class.replace('_', ' ')}` : selected ? `${selected.id} · ${selected.label}` : selectedScene.length > 1 ? `${selectedScene.length} objects`
+    : selEl ? `${selEl.name}${selEl.category ? ` · ${selEl.category}` : ''}` : null
 
   if (mode === 'landing') {
     return (
@@ -1281,6 +1444,9 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       <SceneViewer
         toolsOpen={toolsOpen}
         cloud={cloud}
+        models={designModels}
+        modelsRev={modelsRev}
+        selectedModel={selModel}
         pointObjectIndex={pointObjectIndex}
         voxels={voxels}
         showPoints={showPoints}
@@ -1405,6 +1571,95 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   })}
                 </div>
               ) : null}
+            </>
+          ) : null}
+
+          {panel === 'models' ? (
+            <>
+              <div className="drop-hint">
+                <strong>Append a design model</strong>
+                <span>IFC · Revit · Navisworks · DWG / DXF · STEP / IGES · Rhino · FBX · SketchUp* · OBJ / STL / glTF</span>
+              </div>
+              <input ref={modelInputRef} type="file" accept={MODEL_ACCEPT} multiple hidden
+                onChange={(e) => { for (const f of [...(e.target.files ?? [])]) void appendModel(f); e.target.value = '' }} />
+              <div className="row">
+                <button type="button" className="small" disabled={!!modelBusy} onClick={() => modelInputRef.current?.click()}>Append model…</button>
+              </div>
+              {modelBusy ? (
+                <div className="progress-block" aria-live="polite">
+                  <div className="progress-label"><span>{modelBusy}</span><span>…</span></div>
+                  <div className="progress-track indeterminate" role="progressbar"><div className="progress-fill" /></div>
+                </div>
+              ) : null}
+              {modelErr ? <p className="status error">{modelErr}</p> : null}
+              {designModels.map((m, k) => {
+                const sz = m.worldBox().getSize(new THREE.Vector3())
+                const pl = m.placement
+                const ft = (v: number) => Math.round((v / M_PER_FT) * 100) / 100
+                return (
+                  <div key={m.id} className="model-card">
+                    <div className="model-head">
+                      <label className="model-vis" title="Show / hide">
+                        <input type="checkbox" checked={pl.visible} onChange={(e) => placeModel(k, { visible: e.target.checked })} />
+                        <strong>{m.name}</strong>
+                      </label>
+                      <button type="button" className="pop-close" aria-label={`Remove ${m.name}`} onClick={() => removeModel(k)}>×</button>
+                    </div>
+                    <p className="muted-note">
+                      {m.info.format} · {m.info.counts.elements.toLocaleString()} elements · {m.triangles.toLocaleString()} triangles · {feet(sz.x)} × {feet(sz.z)} × {feet(sz.y)} high
+                    </p>
+                    {m.info.warnings.map((w) => <p key={w} className="muted-note warn">{w}</p>)}
+                    <div className="model-grid">
+                      <label>File units
+                        <select value={pl.unit} onChange={(e) => placeModel(k, { unit: e.target.value })}
+                          title={m.info.assumed_unit ? 'The file does not say its unit: this is a guess' : 'From the file'}>
+                          {Object.entries(UNIT_NAMES).map(([u, n]) => <option key={u} value={u}>{n}{u === m.info.units && m.info.assumed_unit ? ' (guess)' : ''}</option>)}
+                        </select>
+                      </label>
+                      <label>Opacity
+                        <input type="range" min={0.15} max={1} step={0.05} value={pl.opacity} onChange={(e) => placeModel(k, { opacity: Number(e.target.value) })} />
+                      </label>
+                      {(['x', 'y', 'z'] as const).map((a) => (
+                        <label key={a}>{a === 'x' ? 'Move X (ft)' : a === 'y' ? 'Raise (ft)' : 'Move Z (ft)'}
+                          <NumField step={0.5} value={ft(pl[a])} onCommit={(v) => placeModel(k, { [a]: v * M_PER_FT })} />
+                        </label>
+                      ))}
+                      <label>Turn (°)
+                        <NumField step={1} value={Math.round(pl.rot * 10) / 10} onCommit={(v) => placeModel(k, { rot: v })} />
+                      </label>
+                    </div>
+                    <div className="row">
+                      <button type="button" className="secondary small" disabled={!baseBox()} title="Centre it on the scan, standing on its floor"
+                        onClick={() => { const b = baseBox(); if (b) { m.alignTo(b.getCenter(new THREE.Vector3()), voxels ? floorWorld : b.min.y); bumpModels() } }}>Align to scan</button>
+                      <button type="button" className="secondary small" title="The model's own coordinates (georeferenced files that share the scan's frame)"
+                        onClick={() => placeModel(k, { x: 0, y: 0, z: 0, rot: 0 })}>File coordinates</button>
+                      <button type="button" className="secondary small" onClick={() => setFlyTo({ box: m.worldBox(), n: Date.now() })}>Zoom to</button>
+                      {m.info.assumed_unit && !m.id.startsWith('local-') && pl.unit !== m.info.units ? (
+                        <button type="button" className="secondary small" title="Read the file again in this unit (keeps the scale exact)" onClick={() => void reconvertModel(k, pl.unit)}>Re-read in {pl.unit}</button>
+                      ) : null}
+                    </div>
+                    <details className="props">
+                      <summary>Categories</summary>
+                      <ul className="model-cats">
+                        {m.categories().slice(0, 40).map(([c, n]) => <li key={c}><span>{c}</span><b>{n.toLocaleString()}</b></li>)}
+                      </ul>
+                    </details>
+                  </div>
+                )
+              })}
+              {!designModels.length && !modelBusy ? (
+                <p className="muted-note">
+                  Models are placed on the open scan (centred, standing on its floor) and are picked, measured, sectioned and
+                  clash-checked with it. Click an element for its properties.
+                </p>
+              ) : null}
+              <p className="muted-note small-print">
+                {modelFmts
+                  ? modelFmts.autodesk_enabled
+                    ? 'Revit, Navisworks, DWG, SketchUp, Inventor and other Autodesk-read formats are translated by Autodesk Platform Services.'
+                    : '* Revit (RVT), Navisworks (NWD/NWC), DWG, SketchUp and other closed formats need Autodesk Platform Services keys on the server (APS_CLIENT_ID / APS_CLIENT_SECRET). Without them, export IFC from Revit, FBX from Navisworks, DXF from AutoCAD or DAE from SketchUp.'
+                  : apiOk === false ? 'API offline: glTF, OBJ, STL, FBX, Collada and 3MF are read in the browser.' : null}
+              </p>
             </>
           ) : null}
 
@@ -1547,6 +1802,31 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                 <div><dt>Points</dt><dd>{selected.point_count.toLocaleString()}</dd></div>
                 {jobId ? <div><dt>Export</dt><dd><a href={objectDownloadUrl(jobId, selected.path)} download>Object PLY</a></dd></div> : null}
               </dl>
+            ) : selEl && selElModel ? (
+              <>
+                <dl className="facts">
+                  <div><dt>Element</dt><dd>{selEl.name}</dd></div>
+                  {selEl.category ? <div><dt>Category</dt><dd>{selEl.category}</dd></div> : null}
+                  {selEl.type ? <div><dt>Type</dt><dd>{String(selEl.type)}</dd></div> : null}
+                  {selEl.level ? <div><dt>Level</dt><dd>{String(selEl.level)}</dd></div> : null}
+                  {(() => {
+                    const b = selElModel.elementBox(selModel!.el)
+                    if (!b) return null
+                    const sz = b.getSize(new THREE.Vector3())
+                    return <div><dt>Size</dt><dd>{ftIn(sz.x)} × {ftIn(sz.z)} × {ftIn(sz.y)} high</dd></div>
+                  })()}
+                  {selEl.guid ? <div><dt>GlobalId</dt><dd className="mono">{String(selEl.guid)}</dd></div> : null}
+                  <div><dt>Model</dt><dd>{selElModel.name}</dd></div>
+                </dl>
+                {selEl.props && Object.keys(selEl.props).length ? (
+                  <details className="props" open>
+                    <summary>Properties ({Object.keys(selEl.props).length})</summary>
+                    <dl className="facts props-list">
+                      {Object.entries(selEl.props).map(([k, v]) => <div key={k}><dt title={k}>{k.replace(/^[^.]*\./, '')}</dt><dd>{typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v)}</dd></div>)}
+                    </dl>
+                  </details>
+                ) : null}
+              </>
             ) : <p className="muted-note">{selectedScene.length} objects selected.</p>
           ) : null}
           {panel === 'info' && one ? (
@@ -1573,7 +1853,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               <textarea rows={2} placeholder="Notes" aria-label="Notes" value={attrs[one.id]?.notes ?? ''} onChange={(e) => setAttr(one.id, { notes: e.target.value })} />
             </div>
           ) : null}
-          {panel === 'info' && (one || selected || selectedScene.length > 1) ? (
+          {panel === 'info' && (one || selected || selectedScene.length > 1 || selEl) ? (
             <div className="row">
               <button type="button" className="secondary small" onClick={cropToSelection}>{crop ? 'Re-crop to selection' : 'Crop to selection'}</button>
               {crop ? <button type="button" className="secondary small" onClick={() => setCrop(null)}>Clear crop</button> : null}
@@ -1860,7 +2140,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           {selLabel ? (
             <div className="glass sel-chip">
               <button type="button" onClick={() => setPanel('info')} title="Show details">{selLabel}</button>
-              <button type="button" aria-label="Clear selection" onClick={() => { setSelected(null); setSelectedScene([]); setHighlight(null); setPageMarks([]) }}>×</button>
+              <button type="button" aria-label="Clear selection" onClick={() => { setSelected(null); setSelectedScene([]); setSelModel(null); setHighlight(null); setPageMarks([]) }}>×</button>
             </div>
           ) : null}
           {route ? (
@@ -1941,6 +2221,19 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
 }
 
 /** Exact coordinates of the voxel under the cursor (a slicer's coordinate readout). */
+/** a number box that lets you type freely ("1.", "-") and commits each valid number */
+function NumField({ value, step, onCommit }: { value: number; step: number; onCommit: (v: number) => void }) {
+  const [text, setText] = useState(String(value))
+  const focused = useRef(false)
+  useEffect(() => { if (!focused.current) setText(String(value)) }, [value])
+  return (
+    <input type="number" step={step} value={text}
+      onFocus={() => { focused.current = true }}
+      onBlur={() => { focused.current = false; setText(String(value)) }}
+      onChange={(e) => { setText(e.target.value); const v = Number(e.target.value); if (e.target.value.trim() !== '' && Number.isFinite(v)) onCommit(v) }} />
+  )
+}
+
 function ProbeHud({ sink, describe }: { sink: React.MutableRefObject<((h: RayHit | null) => void) | null>; describe: (h: RayHit) => { xyz: string; cell: string; what: string } }) {
   const [h, setH] = useState<RayHit | null>(null)
   useEffect(() => {

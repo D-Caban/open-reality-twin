@@ -44,6 +44,33 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 | `.splat` / `.spz` | Yes: splat centres + colour (transparent floaters dropped) |
 | `.rcp` / `.rcs` / `.fbx` / `.ksplat` / `.sog` | No: export E57 (ReCap), GLB (FBX) or PLY (splats) first |
 
+## Appending design models (BIM / CAD)
+
+**Models (BIM / CAD)** on the left rail appends design models to the open scan (or opens them on their own): drop the
+file anywhere or press *Append model…*. Each model is placed on the scan (centred, standing on its floor) and can be
+moved (feet), turned (degrees), re-scaled to its true unit, faded or hidden. Its elements are picked, measured,
+sectioned, cropped and layout- / clash-checked together with the scan; clicking one shows its name, category, type,
+level, size (feet and inches), GlobalId and properties. Placements are saved with the scan's job.
+
+| Files | How they are read |
+|---|---|
+| IFC 2x3 / IFC4 / IFC4x3 (`.ifc`, `.ifczip`) | IfcOpenShell: every product with its class, GlobalId, storey, type and property sets |
+| AutoCAD DXF | ezdxf: 3-D faces, meshes, polyface meshes and linework, one element per layer (`$INSUNITS`) |
+| STEP / IGES (`.step` `.stp` `.iges` `.igs`) | gmsh (OpenCASCADE): solids meshed, one element per part, in metres |
+| Rhino (`.3dm`) | rhino3dm: meshes and render meshes, object and layer names, model units |
+| FBX, Collada, 3DS, Blender, X3D, LightWave, AC3D … | assimp (FBX unit scale honoured) |
+| glTF / GLB, OBJ, STL, 3MF, mesh PLY, OFF | trimesh |
+| **Revit** (`.rvt` `.rfa`), **Navisworks** (`.nwd` `.nwc`), **DWG**, DGN, SketchUp, Inventor, Fusion, SolidWorks, CATIA | Autodesk Platform Services Model Derivative (set `APS_CLIENT_ID` / `APS_CLIENT_SECRET`): translated to SVF, read with svf-utils into glTF with every element's Revit / Navisworks properties. Without keys the API says what to export instead (IFC from Revit, FBX from Navisworks, DXF from AutoCAD, DAE from SketchUp) |
+
+The API converts every format to the same thing: `model.glb` (metres, Y up, one node per element) and `model.json`
+(units, bounding box, elements and their properties). Files that do not state a unit (OBJ, STL, unitless DXF) get a
+guess the panel lets you correct. With the API offline, the browser itself reads glTF, OBJ, STL, FBX, Collada and 3MF.
+
+API: `POST /jobs/upload {"filename", "bytes", "kind": "model"}` → `PUT /jobs/{id}/chunk` → `POST /jobs/{id}/upload/finish`
+→ `POST /jobs/{id}/convert {"unit": null}` (poll `GET /jobs/{id}` until `status` is `converted`) → `GET /jobs/{id}/model.glb`,
+`GET /jobs/{id}/model.json`. `GET /models/formats` lists what the server reads; `GET` / `PUT /jobs/{scan}/models` keeps
+the models appended to a scan with their placement.
+
 ## Quick start
 
 ### One app (API + viewer on one port)
@@ -95,6 +122,8 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `ORT_MAX_RUNNING` | `1` | Concurrent segmentation jobs |
 | `ORT_DATA_DIR` | `api/data` | Job storage |
 | `ANTHROPIC_API_KEY` / `VOXELMIND_MODEL` | — / `claude-sonnet-5-5` | Claude for Q&A (optional) |
+| `APS_CLIENT_ID` / `APS_CLIENT_SECRET` | — | Autodesk Platform Services: Revit, Navisworks, DWG and other closed formats (optional) |
+| `APS_REGION` / `APS_BUCKET` | `US` / derived | APS data region and the transient bucket models are uploaded to |
 
 ### Deploy (Vercel)
 
@@ -103,9 +132,9 @@ One Vercel project runs the whole app (`vercel.json` at the root, project framew
 | Service | Root | What runs |
 |---|---|---|
 | `web` | `web/` | the viewer (Vite build, served from the CDN) |
-| `api` | `api/` | the API and the full seg3d engine in a container (`api/Dockerfile`: Open3D, OpenUSD, laspy / pye57, rdflib, Claude SDK) |
+| `api` | `api/` | the API and the full seg3d engine in a container (`api/Dockerfile`: Open3D, OpenUSD, laspy / pye57, rdflib, Claude SDK, and the model readers: IfcOpenShell, ezdxf, gmsh, rhino3dm, assimp, svf-utils) |
 
-`/health` and `/jobs/*` route to `api`, everything else to `web`, so the viewer talks to its API on its own origin.
+`/health`, `/jobs/*` and `/models/*` route to `api`, everything else to `web`, so the viewer talks to its API on its own origin.
 Every push to `main` deploys to production; other branches get preview URLs. Set `ANTHROPIC_API_KEY` on the project
 for Claude answers. The same image runs anywhere Docker does: `docker build -t ort-api api && docker run -p 8787:8080 ort-api`.
 

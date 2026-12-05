@@ -295,20 +295,24 @@ def _ensure_ply(job: Path, source: Path, max_points: int = 3_000_000) -> Path:
     return converted
 
 
-def _segment_in_process(job: Path, req: SegmentRequest) -> None:
-    """Run the pipeline in its own process so the API keeps answering (status polls, downloads) while
-    Open3D and NumPy keep the CPU busy; one slot per ORT_MAX_RUNNING."""
+def _in_process(target: Any, job: Path, arg: Any, what: str = "Segmentation") -> None:
+    """Run a job step in its own process so the API keeps answering (status polls, downloads) while
+    Open3D / NumPy / the model readers keep the CPU busy; one slot per ORT_MAX_RUNNING."""
     import multiprocessing as mp
 
     with _RUN_SLOTS:
-        proc = mp.get_context("spawn").Process(target=_segment_worker, args=(str(job), req.model_dump()), daemon=True)
+        proc = mp.get_context("spawn").Process(target=target, args=(str(job), arg), daemon=True)
         proc.start()
         proc.join()
         if proc.exitcode != 0:
             meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
             if meta.get("status") in ("queued", "running"):
                 _write_meta(job, status="failed", stage=None,
-                            error=f"Segmentation stopped unexpectedly (exit code {proc.exitcode}; out of memory?)")
+                            error=f"{what} stopped unexpectedly (exit code {proc.exitcode}; out of memory?)")
+
+
+def _segment_in_process(job: Path, req: SegmentRequest) -> None:
+    _in_process(_segment_worker, job, req.model_dump())
 
 
 def _segment_worker(job: Path | str, req: SegmentRequest | dict) -> None:
@@ -423,8 +427,21 @@ def health() -> dict[str, Any]:
         scene_ok = True
     except (ImportError, OSError) as exc:
         problems["voxelmind"] = str(exc)[:300]
+    models: dict[str, Any] = {}
+    for mod, label in (("ifcopenshell", "ifc"), ("ezdxf", "dxf"), ("gmsh", "step"), ("rhino3dm", "3dm"),
+                       ("trimesh", "mesh")):
+        try:
+            __import__(mod)
+            models[label] = True
+        except (ImportError, OSError) as exc:
+            models[label] = False
+            problems[mod] = str(exc)[:300]
+    models["assimp"] = bool(shutil.which("assimp"))
+    from . import aps
+
+    models["autodesk"] = aps.enabled()
     out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
-           "claude": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+           "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models}
     if problems:
         out["problems"] = problems
     return out
@@ -465,10 +482,18 @@ async def create_job(file: UploadFile = File(...)) -> dict[str, Any]:
 class UploadStart(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     bytes: int = Field(..., gt=0)
+    kind: str = Field("scan", pattern="^(scan|model)$")  # model: a BIM / CAD / mesh file to append to a scan
 
 
-def _check_ext(name: str) -> str:
+def _check_ext(name: str, kind: str = "scan") -> str:
     ext = Path(name).suffix.lower()
+    if kind == "model":
+        from .models import reject_reason
+
+        why = reject_reason(ext)
+        if why:
+            raise HTTPException(400, why)
+        return ext
     try:
         from seg3d.formats import SUPPORTED, UNSUPPORTED
     except ImportError:
@@ -486,7 +511,7 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
     POST /jobs/upload {filename, bytes} -> PUT /jobs/{id}/chunk?offset=N (raw bytes, in order)
     -> POST /jobs/{id}/upload/finish. Small files can still use POST /jobs."""
     _cleanup_old_jobs()
-    ext = _check_ext(req.filename)
+    ext = _check_ext(req.filename, req.kind)
     if req.bytes > MAX_UPLOAD:
         raise HTTPException(413, f"File is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
     job_id = uuid.uuid4().hex[:12]
@@ -495,7 +520,7 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
     if not store.enabled():
         (job / "upload.part").write_bytes(b"")
     return _write_meta(job, job_id=job_id, filename=Path(req.filename).name, bytes=req.bytes, source=f"source{ext}",
-                       received=0, status="uploading", created_at=time.time())
+                       received=0, status="uploading", kind=req.kind, created_at=time.time())
 
 
 @app.put("/jobs/{job_id}/chunk")
@@ -584,8 +609,9 @@ def get_job(job_id: str) -> dict[str, Any]:
     job = _job_dir(job_id)
     meta = _read_meta(job)
     if meta.get("status") in ("queued", "running") and time.time() - meta.get("updated_at", time.time()) > STALE_S:
+        what = "Model conversion" if meta.get("kind") == "model" else "Segmentation"
         meta = _write_meta(job, status="failed", stage=None,
-                           error="Segmentation stopped (the server instance running it was recycled). Run it again.")
+                           error=f"{what} stopped (the server instance running it was recycled). Run it again.")
     result_path = job / "result.json"
     if meta.get("status") == "segmented" and not result_path.exists():
         _local(job, "result.json")
@@ -740,6 +766,109 @@ def ask_job(job_id: str, req: AskRequest) -> dict[str, Any]:
         res["answer"] = answer_to_imperial(res["answer"])
         res["units"] = "imperial"
     return res
+
+
+# ------------------------------------------------------------------ appended models (BIM / CAD / meshes)
+class ConvertRequest(BaseModel):
+    unit: str | None = Field(None, pattern="^(m|mm|cm|dm|in|ft|yd|km|mi|um)$")  # override when the file does not say
+
+
+@app.get("/models/formats")
+def model_formats() -> dict[str, Any]:
+    """Model formats this server reads natively, and the Autodesk ones it reads when APS is configured."""
+    from .models import formats
+
+    return formats()
+
+
+def _convert_worker(job: Path | str, unit: str | None) -> None:
+    from .models import convert_model
+
+    job = Path(job)
+    _write_meta(job, status="running", stage="reading the model", started_at=time.time(), error=None)
+    try:
+        source = next(job.glob("source.*"))
+        meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
+        last = [0.0]
+
+        def progress(stage: str) -> None:
+            if time.time() - last[0] > 2:  # meta goes to shared storage: do not write it for every element
+                last[0] = time.time()
+                _write_meta(job, stage=stage)
+
+        info = convert_model(source, job, progress, unit=unit, name=meta.get("filename"))
+        _share(job, "model.glb", "model.json")
+        summary = {k: info[k] for k in ("format", "units", "assumed_unit", "bbox_m", "counts", "warnings", "offset_m")}
+        _write_meta(job, status="converted", stage=None, finished_at=time.time(), model=summary)
+    except Exception as exc:  # noqa: BLE001 — surface reader errors to the client
+        (job / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        _share(job, "error.log")
+        _write_meta(job, status="failed", stage=None, error=f"Could not read the model: {exc}")
+
+
+@app.post("/jobs/{job_id}/convert")
+def convert_job(job_id: str, req: ConvertRequest | None = None, wait: bool = False) -> dict[str, Any]:
+    """Convert an uploaded model (kind=model) to model.glb + model.json; poll GET /jobs/{id}. `?wait=true` keeps
+    the request open until it is done (the web does this so the instance is not paused mid-job)."""
+    job = _job_dir(job_id)
+    if not list(job.glob("source.*")):
+        raise HTTPException(400, "No uploaded source file on this job")
+    meta = _read_meta(job)
+    if meta.get("kind") != "model":
+        raise HTTPException(400, "This job is a scan; upload models with kind=model")
+    if meta.get("status") == "running":
+        return meta
+    for stale in ("model.glb", "model.json", "error.log"):
+        (job / stale).unlink(missing_ok=True)
+    _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
+    thread = threading.Thread(target=_in_process, args=(_convert_worker, job, (req or ConvertRequest()).unit,
+                                                        "Model conversion"), daemon=True)
+    thread.start()
+    if wait:
+        thread.join()
+        return get_job(job_id)
+    return _read_meta(job)
+
+
+@app.get("/jobs/{job_id}/model.glb")
+def get_model_glb(job_id: str) -> FileResponse:
+    job = _job_dir(job_id)
+    if not _local(job, "model.glb"):
+        raise HTTPException(409, "No converted model on this job yet")
+    return FileResponse(job / "model.glb", media_type="model/gltf-binary", filename="model.glb")
+
+
+@app.get("/jobs/{job_id}/model.json")
+def get_model_json(job_id: str) -> FileResponse:
+    job = _job_dir(job_id)
+    if not _local(job, "model.json"):
+        raise HTTPException(409, "No converted model on this job yet")
+    return FileResponse(job / "model.json", media_type="application/json")
+
+
+class Attached(BaseModel):
+    models: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+
+
+@app.get("/jobs/{job_id}/models")
+def get_attached(job_id: str) -> dict[str, Any]:
+    """Models appended to this scan, with their placement (saved by the viewer)."""
+    job = _job_dir(job_id)
+    if not _local(job, "attached.json"):
+        return {"models": []}
+    return json.loads((job / "attached.json").read_text(encoding="utf-8"))
+
+
+@app.put("/jobs/{job_id}/models")
+def put_attached(job_id: str, body: Attached) -> dict[str, Any]:
+    job = _job_dir(job_id)
+    for m in body.models:
+        mid = str(m.get("job_id", ""))
+        if not mid.isalnum():
+            raise HTTPException(400, "Each model needs the job_id of its converted model")
+    (job / "attached.json").write_text(json.dumps(body.model_dump(), separators=(",", ":")), encoding="utf-8")
+    _share(job, "attached.json")
+    return body.model_dump()
 
 
 DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",

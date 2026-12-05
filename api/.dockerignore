@@ -5,3 +5,4 @@ docs/
 *.egg-info/
 **/__pycache__/
 *.pyc
+app/svf/node_modules/
