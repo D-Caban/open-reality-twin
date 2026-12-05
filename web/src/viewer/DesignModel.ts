@@ -162,6 +162,10 @@ export class DesignModel {
         }
       }
     })
+    // shadows draw every triangle a second time: skipped on very large models (millions of triangles)
+    let total = 0
+    for (const g of groups.values()) total += g.els.length
+    const shadows = total <= 750_000
     for (const { geos, els, color, opacity, map } of groups.values()) {
       const geo = geos.length === 1 ? geos[0] : mergeGeometries(geos, false)
       if (!geo) continue
@@ -176,7 +180,7 @@ export class DesignModel {
       })
       mat.userData.baseOpacity = opacity
       const mesh = new THREE.Mesh(geo, mat)
-      mesh.castShadow = opacity >= 0.99
+      mesh.castShadow = shadows && opacity >= 0.99
       mesh.receiveShadow = true
       mesh.name = 'design-model-part'
       this.group.add(mesh)
@@ -343,12 +347,25 @@ export class DesignModel {
       for (let i = 0; i < p.length; i += 6) len += Math.hypot(p[i + 3] - p[i], p[i + 4] - p[i + 1], p[i + 5] - p[i + 2])
     }
     const triCount = this.triangles
-    const need = (sp: number) => (2 * area) / (sp * sp) + len / sp + triCount
-    while (need(local) > max) local *= 1.25
-    const key = local
+    // every triangle gives its centroid, so a model with more triangles than the budget samples every
+    // `stride`-th centroid only (the loop below used to grow the spacing forever: the page froze)
+    const stride = Math.max(1, Math.ceil((triCount * 1.15) / max))
+    const fixed = triCount / stride
+    const need = (sp: number) => (2 * area) / (sp * sp) / stride + len / sp + fixed
+    for (let i = 0; i < 200 && need(local) > max; i++) local *= 1.25
+    const key = local + stride * 1e6
     if (!this.sampleCache || Math.abs(this.sampleCache.spacing - key) > 1e-9) {
-      const pos: number[] = []
-      const els: number[] = []
+      // typed buffers grown by doubling: millions of points without huge JS arrays
+      let pos = new Float32Array(Math.min(max, triCount / stride + 1024) * 3 + 3072)
+      let els = new Int32Array(pos.length / 3)
+      let n3 = 0, ne = 0
+      const push = (x: number, y: number, z: number, e: number) => {
+        if (n3 + 3 > pos.length) {
+          const p2 = new Float32Array(pos.length * 2); p2.set(pos); pos = p2
+          const e2 = new Int32Array(els.length * 2); e2.set(els); els = e2
+        }
+        pos[n3++] = x; pos[n3++] = y; pos[n3++] = z; els[ne++] = e
+      }
       // mulberry32: a repeatable sequence (the same model gives the same index)
       let seed = 0x9e3779b9
       const rnd = () => {
@@ -364,15 +381,13 @@ export class DesignModel {
           const i = t * 9
           a.set(p[i], p[i + 1], p[i + 2]); b.set(p[i + 3], p[i + 4], p[i + 5]); c.set(p[i + 6], p[i + 7], p[i + 8])
           const A = e1.subVectors(b, a).cross(e2.subVectors(c, a)).length() / 2
-          // the centroid always (small parts stay pickable), then about two points per spacing²
-          pos.push((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3)
-          els.push(triEl[t])
-          const n = Math.floor((2 * A) / s2 + rnd())
+          // the centroid (small parts stay pickable; every stride-th one on huge models), then about two points per spacing²
+          if (t % stride === 0) push((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3, triEl[t])
+          const n = Math.floor((2 * A) / s2 / stride + rnd())
           for (let k = 0; k < n; k++) {
             let u = rnd(), v = rnd()
             if (u + v > 1) { u = 1 - u; v = 1 - v }
-            pos.push(a.x + (b.x - a.x) * u + (c.x - a.x) * v, a.y + (b.y - a.y) * u + (c.y - a.y) * v, a.z + (b.z - a.z) * u + (c.z - a.z) * v)
-            els.push(triEl[t])
+            push(a.x + (b.x - a.x) * u + (c.x - a.x) * v, a.y + (b.y - a.y) * u + (c.y - a.y) * v, a.z + (b.z - a.z) * u + (c.z - a.z) * v, triEl[t])
           }
         }
       }
@@ -384,12 +399,11 @@ export class DesignModel {
           const n = Math.max(1, Math.ceil(L / local))
           for (let k = 0; k <= n; k++) {
             const f = k / n
-            pos.push(p[i] + (p[i + 3] - p[i]) * f, p[i + 1] + (p[i + 4] - p[i + 1]) * f, p[i + 2] + (p[i + 5] - p[i + 2]) * f)
-            els.push(this.lineEl[sgi])
+            push(p[i] + (p[i + 3] - p[i]) * f, p[i + 1] + (p[i + 4] - p[i + 1]) * f, p[i + 2] + (p[i + 5] - p[i + 2]) * f, this.lineEl[sgi])
           }
         }
       }
-      this.sampleCache = { spacing: key, pos: Float32Array.from(pos), el: Int32Array.from(els) }
+      this.sampleCache = { spacing: key, pos: pos.slice(0, n3), el: els.slice(0, ne) }
     }
     // placement applied on every call (it changes without resampling)
     this.group.updateMatrixWorld(true)
