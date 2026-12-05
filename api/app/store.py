@@ -15,9 +15,35 @@ PREFIX = "jobs"
 BIG = 32 * 1024 * 1024  # files above this go up in multipart pieces
 PART = 16 * 1024 * 1024
 
+# errors that mean the store cannot be used at all (suspended for its plan's limits, deleted, a bad token): the API
+# then keeps working on this instance's disk instead of failing every request
+DEAD = ("BlobStoreSuspendedError", "BlobStoreNotFoundError", "BlobAccessError")
+_off: str | None = None
+
+
+class Unavailable(RuntimeError):
+    """The shared store cannot be used; the caller keeps the data on this instance."""
+
 
 def enabled() -> bool:
-    return bool(os.environ.get("BLOB_READ_WRITE_TOKEN"))
+    return bool(os.environ.get("BLOB_READ_WRITE_TOKEN")) and _off is None
+
+
+def status() -> str:
+    """'shared', 'local' (no store configured) or why the store was switched off."""
+    if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+        return "local"
+    return f"off: {_off}" if _off else "shared"
+
+
+def _dead(exc: Exception) -> bool:
+    """True (and the store switched off for this instance) when `exc` says the store cannot be used."""
+    global _off
+    if type(exc).__name__ in DEAD or "suspended" in str(exc).lower():
+        _off = f"{type(exc).__name__}: {str(exc)[:160]}"
+        print(f"[store] Vercel Blob is unavailable ({_off}); jobs stay on this instance's disk", flush=True)
+        return True
+    return False
 
 
 def _key(job_id: str, rel: str) -> str:
@@ -25,11 +51,17 @@ def _key(job_id: str, rel: str) -> str:
 
 
 def put_bytes(job_id: str, rel: str, data: bytes) -> None:
+    """Raises Unavailable when the store cannot be used (the caller keeps the data itself)."""
     if not enabled():
         return
     from vercel.blob import sync as blob
 
-    blob.put_blob(_key(job_id, rel), data, access="private", allow_overwrite=True)
+    try:
+        blob.put_blob(_key(job_id, rel), data, access="private", allow_overwrite=True)
+    except Exception as exc:  # noqa: BLE001
+        if _dead(exc):
+            raise Unavailable(_off) from exc
+        raise
 
 
 def put_file(job: Path, rel: str) -> None:
@@ -41,12 +73,17 @@ def put_file(job: Path, rel: str) -> None:
     path = job / rel
     if not path.is_file():
         return
-    if path.stat().st_size <= BIG:
-        blob.put_blob(_key(job.name, rel), path.read_bytes(), access="private", allow_overwrite=True)
-        return
-    with blob.multipart_upload_blob(_key(job.name, rel), access="private", allow_overwrite=True) as up, path.open("rb") as fh:
-        while piece := fh.read(PART):
-            up.upload_part(piece)
+    try:
+        if path.stat().st_size <= BIG:
+            blob.put_blob(_key(job.name, rel), path.read_bytes(), access="private", allow_overwrite=True)
+            return
+        with blob.multipart_upload_blob(_key(job.name, rel), access="private", allow_overwrite=True) as up, \
+                path.open("rb") as fh:
+            while piece := fh.read(PART):
+                up.upload_part(piece)
+    except Exception as exc:  # noqa: BLE001
+        if not _dead(exc):
+            raise
 
 
 def put_tree(job: Path, skip: tuple[str, ...] = ()) -> None:
@@ -77,6 +114,10 @@ def get_file(job: Path, rel: str) -> bool:
         return True
     except blob.BlobNotFoundError:
         return dest.is_file()
+    except Exception as exc:  # noqa: BLE001
+        if _dead(exc):
+            return dest.is_file()
+        raise
 
 
 def get_bytes(job_id: str, rel: str) -> bytes | None:
@@ -88,6 +129,10 @@ def get_bytes(job_id: str, rel: str) -> bytes | None:
         return blob.get_blob(_key(job_id, rel), access="private").body
     except blob.BlobNotFoundError:
         return None
+    except Exception as exc:  # noqa: BLE001
+        if _dead(exc):
+            return None
+        raise
 
 
 def names(job_id: str, sub: str = "") -> list[str]:
@@ -98,7 +143,12 @@ def names(job_id: str, sub: str = "") -> list[str]:
 
     prefix = _key(job_id, sub)
     start = len(_key(job_id, ""))
-    return [b.pathname[start:] for b in blob.query_blobs(prefix=prefix)]
+    try:
+        return [b.pathname[start:] for b in blob.query_blobs(prefix=prefix)]
+    except Exception as exc:  # noqa: BLE001
+        if _dead(exc):
+            return []
+        raise
 
 
 def pull_job(job: Path) -> bool:
@@ -121,4 +171,8 @@ def delete(job_id: str, rels: list[str]) -> None:
         return
     from vercel.blob import sync as blob
 
-    blob.delete_blob([_key(job_id, r) for r in rels])
+    try:
+        blob.delete_blob([_key(job_id, r) for r in rels])
+    except Exception as exc:  # noqa: BLE001
+        if not _dead(exc):
+            raise
