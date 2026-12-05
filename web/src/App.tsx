@@ -50,6 +50,8 @@ import { loadPly, type PlyCloud } from './lib/ply'
 import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
 import { isSplatFile, SplatLayer, type SplatQuality } from './viewer/SplatLayer'
 import TwinView from './components/TwinView'
+import { dayOf, opsStats, planOps, TRUCK } from './viewer/OpsSim'
+import type { SimClock } from './viewer/OpsLayer'
 import { buildTwin, STATUS_COLOUR, type Status as TwinStatus, type TwinAsset } from './lib/twin'
 import { deviation as measureDeviation, registerModel, type Deviation, type FitResult } from './viewer/ScanFit'
 import { DesignModel, LOCAL_MODEL_EXT, MODEL_BASE, MODEL_SPAN, parseGlb, parseLocalModel, UNIT_NAMES, type ModelInfo, type Placement } from './viewer/DesignModel'
@@ -232,6 +234,10 @@ export default function App() {
   const [twinOn, setTwinOn] = useState(false)
   const [twinStatus, setTwinStatus] = useState<Record<string, TwinStatus>>({})
   const [twinSel, setTwinSel] = useState<string | null>(null)
+  const [opsOn, setOpsOn] = useState(true)
+  const [opsRoutes, setOpsRoutes] = useState(true)
+  const twinClock = useRef<SimClock>({ t: Date.now(), wall: performance.now(), rate: 1 })
+  const onTwinClock = useCallback((t: number, rate: number) => { twinClock.current = { t, wall: performance.now(), rate } }, [])
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
   const probeSink = useRef<((h: RayHit | null) => void) | null>(null)
   const onHover = useCallback((h: RayHit | null) => probeSink.current?.(h), [])
@@ -1450,6 +1456,24 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const selElModel = selModel ? designModels[selModel.index] ?? null : null
 
   // ------------------------------------------------------------------ live twin
+  const opsPlan = useMemo(() => (sceneDoc ? planOps(sceneDoc) : null), [sceneDoc])
+  const opsKey = fileName ?? 'scene'
+  const opsProps = useMemo(() => (opsPlan ? {
+    stats: (t: number) => opsStats(opsPlan, dayOf(opsPlan, t, opsKey), t),
+    on: opsOn, setOn: setOpsOn, routes: opsRoutes, setRoutes: setOpsRoutes,
+    schedule: (t: number) => {
+      const day = dayOf(opsPlan, t, opsKey)
+      const hm = (x: number) => new Date(x).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const rows = [['truck', 'door', 'type', 'arrives', 'at dock', 'leaves dock', 'pallets', 'pallets moved']]
+      day.trucks.forEach((tr, i) => {
+        const inAt = tr.arrive + (TRUCK.road + TRUCK.pivot + TRUCK.back) * 60_000
+        const outAt = inAt + TRUCK.dockOut * 60_000
+        const moved = day.tasks.filter((k) => k.door === tr.door && k.t0 >= inAt && k.t0 < outAt).length
+        rows.push([`T${String(i + 1).padStart(2, '0')}`, opsPlan.doors[tr.door].id, tr.kind, hm(tr.arrive), hm(inAt), hm(outAt), String(tr.pallets), String(moved)])
+      })
+      return rows.map((r) => r.join(',')).join('\n')
+    },
+  } : null), [opsPlan, opsKey, opsOn, opsRoutes])
   useEffect(() => { if (panel === 'twin') setTwinOn(true) }, [panel])
   useEffect(() => { if (!twinAssets.length) { setTwinOn(false); setTwinSel(null) } }, [twinAssets])
   const twinWorld = useCallback((a: TwinAsset) => new THREE.Vector3(...a.pos).applyMatrix4(sceneMatrix), [sceneMatrix])
@@ -1618,6 +1642,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         objectBounds={objectBounds}
         onPick={onPick}
         twinMarkers={twinMarkers}
+        ops={twinOn && opsOn && opsPlan ? { plan: opsPlan, key: opsKey, clock: twinClock, toWorld: sceneMatrix, routes: opsRoutes } : null}
         onTwinMarker={(id) => { setTwinOn(true); setTwinSel(id); setPanel('twin') }}
         crop={crop}
         layoutBox={layoutBox}
@@ -1684,7 +1709,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       {twinOn || panel === 'twin' ? (
         <TwinView assets={twinAssets} open={panel === 'twin'} onClose={() => setPanel(null)}
           onExit={() => { setTwinOn(false); setTwinSel(null); if (panel === 'twin') setPanel(null) }}
-          onFocus={focusTwin} onStatus={setTwinStatus} selected={twinSel} onSelect={setTwinSel} />
+          onFocus={focusTwin} onStatus={setTwinStatus} selected={twinSel} onSelect={setTwinSel}
+          onClock={onTwinClock} ops={opsProps} />
       ) : null}
 
       {panel && panel !== 'twin' ? (

@@ -78,6 +78,22 @@ Readings are simulated (repeatable, with a daily profile and realistic faults: a
 forklift running low, a night-time riser pressure dip) until a live feed is connected; `TelemetryFeed` in
 `web/src/lib/twin.ts` takes pushed values that override the simulation sensor by sensor.
 
+### Operations simulation (distribution warehouse)
+
+With the live twin on, scans with dock doors, racks and aisles (the sample warehouse) run a 4-D operations
+simulation in the 3-D view, on the twin's timeline (live, or replayed at 60× / 600×):
+
+- **Trucks**: 53 ft trailers arrive on the yard road, back onto the scanned dock doors, are unloaded (inbound,
+  mornings) or loaded (outbound, afternoons) and leave; roll-up doors open and dock lights turn red while a truck
+  is at the door.
+- **Forklifts**: a fleet carries pallets between the dock and the real rack positions (empty slots for put-away,
+  pallets put away earlier for picks), along the real aisles and cross aisles, lifting to the real beam levels;
+  dashed lines show each forklift's route.
+- **Pallets** appear in the racks as they are put away and leave as they are picked; pallets wait on the dock while
+  a trailer is worked.
+- KPIs: trucks at the dock, pallets moved today; the drawer adds put-away / pick counts, the next arrival and a
+  CSV of the day's dock schedule. Deterministic (`web/src/viewer/OpsSim.ts`), drawn by `OpsLayer.tsx`.
+
 ## Scan vs model, and generated models
 
 On each appended model's card (Models panel):

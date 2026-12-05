@@ -1172,3 +1172,5 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
 .twin-pin.sel { border-color: var(--pin); box-shadow: 0 0 0 2px var(--pin); }
 @media (max-width: 1100px) { .twin-kpis { left: 76px; right: 12px; top: 64px; max-width: calc(100vw - 88px); } }
 @media (max-width: 720px) { .twin-timeline { bottom: 76px; } }
+
+.twin-check { display: flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; }

@@ -2,7 +2,7 @@
  * 3-D viewer: voxel model and / or point cloud, lit like an outdoor model (sky, sun shadows, ambient
  * occlusion, filmic tone mapping), with Navisworks-style navigation (toolbar, ViewCube, walk / fly HUD).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import { Html } from '@react-three/drei'
 import * as THREE from 'three'
@@ -15,6 +15,8 @@ import { PointLayer } from '../viewer/PointLayer'
 import type { ColourMode, Lighting, RenderMode, VoxelModel } from '../viewer/VoxelModel'
 import { ftIn } from '../lib/units'
 import { MODEL_BASE, MODEL_SPAN, modelPayload, type DesignModel } from '../viewer/DesignModel'
+import { OpsLayer, type SimClock } from '../viewer/OpsLayer'
+import type { OpsPlan } from '../viewer/OpsSim'
 import { SPLAT_BUDGET, spark, type SplatLayer, type SplatQuality } from '../viewer/SplatLayer'
 
 /** What the App can ask of the viewer (analysis, capture, guided walks). */
@@ -109,6 +111,8 @@ export type ViewerProps = {
   /** live-twin equipment pins (world positions) */
   twinMarkers?: { id: string; pos: THREE.Vector3; label: string; colour: string; selected?: boolean }[]
   onTwinMarker?: (id: string) => void
+  /** the warehouse operations simulation (trucks, forklifts, pallets), driven by the twin's clock */
+  ops?: { plan: OpsPlan; key: string; clock: MutableRefObject<SimClock>; toWorld: THREE.Matrix4; routes: boolean } | null
 }
 
 type Built = { index: SpatialIndex | null; ms: number }
@@ -847,6 +851,7 @@ export function SceneViewer(props: ViewerProps) {
       >
         <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
+        {props.ops ? <OpsLayer plan={props.ops.plan} planKey={props.ops.key} clock={props.ops.clock} toWorld={props.ops.toWorld} routes={props.ops.routes} /> : null}
         {(props.twinMarkers ?? []).map((m) => (
           <Html key={m.id} position={m.pos} center zIndexRange={[4, 0]} style={{ pointerEvents: 'none' }}>
             <button type="button" className={`twin-pin${m.selected ? ' sel' : ''}`} style={{ ['--pin' as string]: m.colour, pointerEvents: 'auto' }}
