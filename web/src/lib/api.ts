@@ -130,7 +130,7 @@ export async function fetchPreviewPly(jobId: string): Promise<ArrayBuffer> {
 }
 
 /** Formats the upload accepts (point clouds, meshes, Gaussian splats). */
-export const UPLOAD_ACCEPT = '.e57,.las,.laz,.ply,.pcd,.xyz,.pts,.txt,.csv,.obj,.stl,.glb,.gltf,.splat,.spz'
+export const UPLOAD_ACCEPT = '.e57,.las,.laz,.ply,.pcd,.xyz,.pts,.txt,.csv,.obj,.stl,.glb,.gltf,.splat,.spz,.ksplat,.sog'
 
 export async function segmentJob(
   jobId: string,
@@ -177,7 +177,7 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   return res.json()
 }
 
-export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip'
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip' | 'splat.spz'
 
 export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`

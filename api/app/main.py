@@ -437,11 +437,18 @@ def health() -> dict[str, Any]:
             models[label] = False
             problems[mod] = str(exc)[:300]
     models["assimp"] = bool(shutil.which("assimp"))
+    try:
+        from seg3d.formats import splat_transform_cmd
+
+        out_splats = bool(splat_transform_cmd())
+    except ImportError:
+        out_splats = False
     from . import aps
 
     models["autodesk"] = aps.enabled()
     out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
-           "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models}
+           "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models,
+           "splat_transform": out_splats}
     if problems:
         out["problems"] = problems
     return out
@@ -872,7 +879,47 @@ def put_attached(job_id: str, body: Attached) -> dict[str, Any]:
 
 
 DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
-                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip"}
+                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip",
+                "splat.spz": "application/octet-stream"}
+
+
+def _splat_source(job: Path) -> Path | None:
+    """The uploaded file when it is a Gaussian splat capture (3DGS .ply, .spz, .splat, .ksplat, .sog, .lcc)."""
+    src = next(iter(job.glob("source.*")), None)
+    if src is None:
+        return None
+    ext = src.suffix.lower()
+    if ext in (".spz", ".splat", ".ksplat", ".sog", ".lcc"):
+        return src
+    if ext == ".ply":
+        with src.open("rb") as fh:
+            head = fh.read(16384).split(b"end_header", 1)[0]
+        return src if b"f_dc_0" in head and b"opacity" in head else None
+    return None
+
+
+@app.get("/jobs/{job_id}/splat.spz")
+def get_splat_spz(job_id: str) -> FileResponse:
+    """The capture as a compressed SPZ (about a tenth of a 3DGS .ply; NaN splats removed), for sharing and for
+    viewers such as SuperSplat, Spark or Niantic Scaniverse. Made on first request with splat-transform."""
+    job = _job_dir(job_id)
+    out = job / "deliverables" / "splat.spz"
+    if not _local(job, "deliverables/splat.spz"):
+        if not list(job.glob("source.*")):
+            _local(job, _read_meta(job).get("source", "source.ply"))
+        src = _splat_source(job)
+        if src is None:
+            raise HTTPException(404, "This job's upload is not a Gaussian splat capture")
+        from seg3d.formats import FormatError, splat_transform
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with _CONVERT_LOCK:
+                splat_transform(src, out, "-N")
+        except FormatError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        _share(job, "deliverables/splat.spz")
+    return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-splats.spz")
 
 
 @app.get("/jobs/{job_id}/deliverables")
@@ -893,6 +940,8 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
     docs.append("scene.graphml")
     if (job / "objects.zip").exists() or "objects.zip" in store.names(job_id, "objects.zip"):
         docs.append("objects.zip")
+    if _splat_source(job) is not None:
+        docs.append("splat.spz")
     return {"documents": docs, "objects": objects, "units": "ft"}
 
 
@@ -902,6 +951,8 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
     or every object as a PLY (ZIP). Documents are generated from the scene graph on first request."""
     if name not in DELIVERABLES:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
+    if name == "splat.spz":
+        return get_splat_spz(job_id)
     job = _job_dir(job_id)
     if name == "objects.zip":
         if not _local(job, name):

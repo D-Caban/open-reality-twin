@@ -38,11 +38,25 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 | Format | MVP |
 |---|---|
 | `.ply` point cloud | Yes (client view + API seg) |
-| `.ply` Graphdeco Gaussian | Yes (view as colored points; seg preserves Gaussian attrs via seg3d) |
+| Gaussian splats: 3DGS `.ply`, `.spz`, `.sog`, `.splat`, `.ksplat` | Yes: drawn as true splats (see *Gaussian splats* below); segmented from splat centres. `.sog` / `.ksplat` / SPZ v4 use splat-transform on the API |
 | `.e57` / `.las` / `.laz` / `.pcd` / `.pts` / `.xyz` | Yes: the API converts to PLY (`seg3d.formats`), the viewer draws `GET /jobs/{id}/preview.ply`. `.laz` needs `laspy[lazrs]` on the API |
 | Meshes `.obj` / `.stl` / `.glb` / `.gltf` / mesh `.ply` | Yes: sampled to surface points by the API |
-| `.splat` / `.spz` | Yes: splat centres + colour (transparent floaters dropped) |
-| `.rcp` / `.rcs` / `.fbx` / `.ksplat` / `.sog` | No: export E57 (ReCap), GLB (FBX) or PLY (splats) first |
+| `.rcp` / `.rcs` | No: export E57 from ReCap first |
+
+## Gaussian splats
+
+Splat captures (3DGS `.ply`, compressed `.ply`, `.spz`, `.sog`, `.splat`, `.ksplat`) are drawn as real Gaussian splats
+with [Spark](https://sparkjs.dev) (three.js, MIT), in the same scene as the voxel model, point cloud and BIM models:
+
+- **Level of detail**: a LoD tree is built in a worker when the file opens; distant splats merge so the viewer draws
+  at most 0.6 / 1.5 / 3.5 million splats (Display: *Fast · Balanced · Detail*), whatever the capture's size.
+- **Collision and walking**: opaque, surface-sized splat centres (floaters and sky splats left out) fill the spatial
+  index, so Walk / Fly collide with walls and stand on floors, and picking, measuring, the layout check and routes
+  work inside the capture.
+- **Sections**: the height section (slider on the right) and the section box cut the splats too.
+- **Compressed export**: *Splats (SPZ)* in Scan & files (`GET /jobs/{id}/splat.spz`) re-encodes the upload with
+  PlayCanvas splat-transform, about a tenth of a 3DGS `.ply`.
+- *Sample splats* (Scan & files) opens a small synthetic splat room.
 
 ## Appending design models (BIM / CAD)
 

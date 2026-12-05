@@ -46,6 +46,7 @@ import { orientSegObject, remapName } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
+import { isSplatFile, SplatLayer, type SplatQuality } from './viewer/SplatLayer'
 import { DesignModel, LOCAL_MODEL_EXT, MODEL_BASE, MODEL_SPAN, parseGlb, parseLocalModel, UNIT_NAMES, type ModelInfo, type Placement } from './viewer/DesignModel'
 import {
   CLASS_COLOURS,
@@ -124,11 +125,16 @@ const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean 
   'scene.usda': { label: 'OpenUSD', title: 'Omniverse / Isaac stage: one prim per object and MEP element' },
   'scene.graphml': { label: 'Scene graph', title: 'GraphML for Gephi, yEd or NetworkX' },
   'objects.zip': { label: 'All objects (PLY, ZIP)', title: "Every object's own scan points, in the scan's coordinates" },
+  'splat.spz': { label: 'Splats (SPZ)', title: 'The Gaussian splat capture compressed to SPZ (about a tenth of a 3DGS .ply), for SuperSplat, Spark and other splat viewers' },
 }
 
 export default function App() {
   const [mode, setMode] = useState<Mode>('landing')
   const [cloud, setCloud] = useState<PlyCloud | null>(null)
+  // Gaussian splats drawn as splats; `cloud` then holds their centres (collision, picking, segmentation boxes)
+  const [splat, setSplat] = useState<SplatLayer | null>(null)
+  const [showSplats, setShowSplats] = useState(true)
+  const [splatQuality, setSplatQuality] = useState<SplatQuality>(() => (new URLSearchParams(window.location.search).get('quality') === 'low' ? 'performance' : 'balanced'))
   const [fileName, setFileName] = useState<string | null>(null)
   const [jobId, setJobId] = useState<string | null>(null)
   const [result, setResult] = useState<SegmentResult | null>(null)
@@ -1019,6 +1025,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     setRoute(null)
     setPins([])
     setSelModel(null)
+    setSplat((cur) => { cur?.dispose(); return null })
     setDesignModels((cur) => { cur.forEach((m) => m.dispose()); return [] })
     attachedFor.current = null
   }
@@ -1028,6 +1035,29 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     resetScene()
     const isPly = file.name.toLowerCase().endsWith('.ply')
     try {
+      const head = await file.slice(0, 16384).arrayBuffer()
+      if (isSplatFile(file.name, head)) {
+        // Gaussian splats: drawn as splats in the page (level of detail, sorting), their centres become the
+        // collision / picking cloud; the API still gets the file for segmentation
+        setBusy(`Reading ${file.name}: ${mbOf(file.size)} MB…`)
+        const layer = await SplatLayer.load(await file.arrayBuffer(), file.name, (st) => setBusy(st))
+        layer.place(remapMatrix(layer.orient))
+        setSplat(layer)
+        setCloud(layer.cloud)
+        setFileName(file.name)
+        setShowSplats(true)
+        setShowPoints(false)
+        setMode('app')
+        setBusy('Uploading to API…')
+        try {
+          const meta = await uploadPly(file, (sent, total) => setBusy(`Uploading to API: ${mbOf(sent)} of ${mbOf(total)} MB…`))
+          setJobId(meta.job_id)
+          setApiOk(true)
+        } catch {
+          setJobId(null)
+        }
+        return
+      }
       if (!isPly) {
         // E57, LAS/LAZ, PCD, meshes, .splat/.spz: the API converts, then the viewer draws its PLY preview
         setBusy(`Uploading ${file.name}…`)
@@ -1382,6 +1412,17 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     return () => { live = false }
   }, [jobId, apiOk, sceneReady, result])
   const hasModel = Boolean(cloud || voxels || designModels.length)
+  const loadSplatSample = async () => {
+    setBusy('Loading the sample splat room…')
+    try {
+      const res = await fetch(`${BASE}samples/splat-room.spz`)
+      if (!res.ok) throw new Error('Sample missing: samples/splat-room.spz')
+      await ingestFile(new File([await res.blob()], 'splat-room.spz'))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setBusy(null)
+    }
+  }
 
   const KEYS: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string }[] = [
     { id: 'scan', label: 'Scan & files', show: true, icon: <path d="M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3M8 9.5 12 7.5l4 2v5l-4 2-4-2zM8 9.5l4 2 4-2M12 11.5v5" /> },
@@ -1444,6 +1485,9 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       <SceneViewer
         toolsOpen={toolsOpen}
         cloud={cloud}
+        splat={splat}
+        showSplats={showSplats}
+        splatQuality={splatQuality}
         models={designModels}
         modelsRev={modelsRev}
         selectedModel={selModel}
@@ -1491,6 +1535,14 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         </>
       ) : null}
 
+      {splat && !voxels && api ? (() => {
+        // the height section for a splat capture: 4 in. layers from its floor to its top
+        const cell = 0.1016, base = splat.cloud.bbox.min[1]
+        const layers = Math.max(1, Math.ceil((splat.cloud.bbox.max[1] - base) / cell))
+        return <LayerSlider layers={layers} cell={cell} base={base} floor={base} section={section}
+          onChange={(lo, hi) => setSection({ on: lo > 0 || hi < layers, min: base + lo * cell, max: base + hi * cell })} />
+      })() : null}
+
       {/* ---------------------------------------------------------------- identity */}
       <div className="glass brand-pill">
         <button type="button" className="brand-home" onClick={() => setMode('landing')} title="Home">Open Reality Twin</button>
@@ -1531,16 +1583,22 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             <>
               <div className="drop-hint">
                 <strong>Drop a scan anywhere</strong>
-                <span>E57 · LAS/LAZ · PLY · PCD · PTS/XYZ · OBJ/STL/GLB · Gaussian splats</span>
+                <span>E57 · LAS/LAZ · PLY · PCD · PTS/XYZ · OBJ/STL/GLB · Gaussian splats (PLY · SPZ · SOG · SPLAT · KSPLAT)</span>
               </div>
               <input ref={fileInputRef} type="file" accept={UPLOAD_ACCEPT} hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void ingestFile(f) }} />
               <div className="row">
                 <button type="button" className="secondary small" onClick={() => fileInputRef.current?.click()}>Browse…</button>
                 <button type="button" className="secondary small" onClick={() => void loadWarehouse()}>Sample warehouse</button>
+                <button type="button" className="secondary small" onClick={() => void loadSplatSample()}>Sample splats</button>
                 <button type="button" className="small" disabled={!jobId || !!busy || !cloud || Boolean(sceneDoc && !result)} onClick={() => void runSegment()}>Segment</button>
               </div>
               <dl className="facts">
-                <div><dt>Points</dt><dd>{cloud ? cloud.count.toLocaleString() : '—'}</dd></div>
+                {splat ? (
+                  <>
+                    <div><dt>Gaussian splats</dt><dd>{splat.stats.splats.toLocaleString()}</dd></div>
+                    <div><dt>Collision points</dt><dd title="Opaque, surface-sized splat centres: walk, pick and measure use these">{splat.stats.kept.toLocaleString()} · {splat.stats.floaters.toLocaleString()} floaters left out</dd></div>
+                  </>
+                ) : <div><dt>Points</dt><dd>{cloud ? cloud.count.toLocaleString() : '—'}</dd></div>}
                 {voxels ? <div><dt>Voxels</dt><dd>{voxels.count.toLocaleString()} × {ftIn(voxels.voxelSize).replace("0′ ", '')}</dd></div> : null}
                 {env?.footprint ? <div><dt>Footprint</dt><dd>{feet(env.footprint[0] * sceneUnit)} × {feet(env.footprint[1] * sceneUnit)}</dd></div> : null}
                 {env?.clear_height ? <div><dt>Clear height</dt><dd>{ftIn(env.clear_height * sceneUnit)}</dd></div> : null}
@@ -1557,6 +1615,12 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                 </div>
               ) : null}
               {error ? <p className="status error">{error}</p> : null}
+              {jobId && apiOk && splat && !sceneReady ? (
+                <div className="deliverables">
+                  <span>Deliverables</span>
+                  <a href={deliverableUrl(jobId, 'splat.spz')} download title={DOCS['splat.spz'].title}>{DOCS['splat.spz'].label}</a>
+                </div>
+              ) : null}
               {jobId && apiOk && sceneReady ? (
                 <div className="deliverables">
                   <span>Deliverables</span>
@@ -1667,7 +1731,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             <>
               <div className="seg-row" role="group" aria-label="Layers">
                 <button type="button" className={`chip${showModel ? ' on' : ''}`} disabled={!voxels} onClick={() => setShowModel((v) => !v)}>Voxel model</button>
-                <button type="button" className={`chip${showPoints ? ' on' : ''}`} disabled={!cloud} onClick={() => setShowPoints((v) => !v)}>Point cloud</button>
+                {splat ? <button type="button" className={`chip${showSplats ? ' on' : ''}`} onClick={() => setShowSplats((v) => !v)}>Splats</button> : null}
+                <button type="button" className={`chip${showPoints ? ' on' : ''}`} disabled={!cloud} onClick={() => setShowPoints((v) => !v)}>{splat ? 'Splat centres' : 'Point cloud'}</button>
                 <button type="button" className={`chip${sky ? ' on' : ''}`} onClick={() => setSky((v) => !v)}>Sky</button>
                 <button type="button" className={`chip${edges ? ' on' : ''}`} disabled={!voxels} onClick={() => setEdges((v) => !v)}>Voxel edges</button>
                 <button type="button" className={`chip${shadows ? ' on' : ''}`} onClick={() => setShadows((v) => !v)}>Shadows</button>
@@ -1675,6 +1740,15 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   title="Draw the voxel model by ray marching through the voxel grid (one box, no model triangles) instead of merged triangles. Compare the fps readout while moving."
                   onClick={() => setRenderMode((m) => (m === 'raymarch' ? 'raster' : 'raymarch'))}>Ray-marched</button>
               </div>
+              {splat ? (
+                <div className="seg-row" role="radiogroup" aria-label="Splat detail">
+                  {(['performance', 'balanced', 'quality'] as SplatQuality[]).map((q) => (
+                    <button key={q} type="button" role="radio" aria-checked={splatQuality === q} className={`chip${splatQuality === q ? ' on' : ''}`}
+                      title={`Level of detail: at most ${q === 'performance' ? '0.6' : q === 'balanced' ? '1.5' : '3.5'} million splats drawn at once; distant splats merge`}
+                      onClick={() => setSplatQuality(q)}>{q === 'performance' ? 'Fast' : q === 'balanced' ? 'Balanced' : 'Detail'}</button>
+                  ))}
+                </div>
+              ) : null}
               {voxels ? (
                 <div className="seg-row" role="radiogroup" aria-label="Colour">
                   {(['materials', 'class', 'system'] as ColourMode[]).map((m) => (
