@@ -564,6 +564,7 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .askdock > * { pointer-events: auto; }
 .viewport.twin-on .askdock { bottom: 76px; }
 .askrow { display: flex; gap: 8px; align-items: center; }
+.ask-step { height: 40px; flex: none; }
 .askbar {
   position: relative; flex: 1; min-width: 0; display: flex; align-items: center; gap: 0.35rem;
   height: 54px; padding: 0 7px 0 8px; border-radius: 14px;

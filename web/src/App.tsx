@@ -1578,8 +1578,25 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const baseName = (fileName ?? 'scene').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w -]+/g, '').trim() || 'scene'
   const labelSource = (id: string) => (corrections[id] ? 'corrected' : confirmed.includes(id) ? 'reviewed' : 'segmentation')
   // a mesh opened on its own can go to the spatial engine as a scan: points -> voxels -> scene graph -> questions
-  const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.file && UPLOAD_ACCEPT.split(',').some((e) => m.file!.name.toLowerCase().endsWith(e))) ?? null : null
-  const analyzeModel = (m: DesignModel) => { if (!m.file) return; autoSegment.current = true; void ingestFile(m.file) }
+  // any model opened on its own (IFC, Revit, glTF…) can go to the spatial engine as a scan:
+  // points -> voxels -> scene graph -> questions. Meshes the engine reads go as they are; others are sent as glTF.
+  const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.placement.visible) ?? designModels[0] ?? null : null
+  const analyzeModel = async (m: DesignModel) => {
+    const direct = m.file && ['.obj', '.stl', '.glb', '.gltf'].some((e) => m.file!.name.toLowerCase().endsWith(e))
+    let file = direct ? m.file! : null
+    if (!file) {
+      setBusy(`Preparing ${m.name} for the spatial engine…`)
+      try {
+        file = new File([await m.toGlb()], `${m.name.replace(/\.[a-z0-9]+$/i, '')}.glb`, { type: 'model/gltf-binary' })
+      } catch (err) {
+        setBusy(null)
+        setError(`Could not prepare ${m.name}: ${err instanceof Error ? err.message : String(err)}`)
+        return
+      }
+    }
+    autoSegment.current = true
+    void ingestFile(file)
+  }
   const exportUSD = () => {
     if (!sceneDoc) return
     void saveFile(`${baseName}.usda`, toUSDA(sceneDoc, { name: fileName ?? baseName, unit: sceneUnit, attrs: (id) => attrs[id], source: labelSource, voxelM: voxels?.voxelSize }), 'text/plain')
@@ -2422,7 +2439,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {analyzable ? sec('Ask about this model', null, (
           <>
             <p className="note">The spatial engine samples the mesh into points, voxelizes it, segments it into objects and builds the scene graph the questions run on. The model is replaced by that version.</p>
-            <button type="button" className="btn reason sm" disabled={!!busy} onClick={() => analyzeModel(analyzable)}>Build a scene graph from {analyzable.name}</button>
+            <button type="button" className="btn reason sm" disabled={!!busy} onClick={() => void analyzeModel(analyzable)}>Build a scene graph from {analyzable.name}</button>
           </>
         )) : null}
         {sec('Reasoning', null, (
@@ -2720,6 +2737,13 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             ) : null}
 
             <div className="askrow">
+              {!canAsk && analyzable ? (
+                <button type="button" className="btn reason ask-step" disabled={!!busy} onClick={() => void analyzeModel(analyzable)}
+                  title="The spatial engine voxelizes the model, segments it into objects and builds the scene graph questions run on">Build scene graph to ask</button>
+              ) : !canAsk && jobId && cloud && !sceneDoc ? (
+                <button type="button" className="btn reason ask-step" disabled={!!busy} onClick={() => void runSegment()}
+                  title="Segment the scan into objects, voxelize it and build the scene graph questions run on">Segment and voxelize</button>
+              ) : null}
               {selLabel ? (
                 <div className="sel-chip">
                   <button type="button" onClick={showProps} title="Show its properties">{selLabel}</button>
