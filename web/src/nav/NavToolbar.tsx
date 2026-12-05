@@ -6,6 +6,7 @@ import { ftIn, ftPerS, M_PER_FT } from '../lib/units'
 const S = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' } as const
 
 export const ICONS: Record<Tool | 'fit' | 'settings', ReactNode> = {
+  pointer: <g {...S}><path d="M5 3.5 16.5 12l-5 1 3 6-2.3 1.1-3-6-3.7 3.2z" /><path d="M18.5 3.5a3 3 0 0 1 2 2.6M17.5 6.5a1 1 0 0 1 .6.6" /></g>,
   select: <path {...S} d="M6 3.5 18 13l-5.2.9 3 5.6-2.2 1.1-3-5.6L6.6 18.3z" />,
   orbit: (
     <g {...S}>
@@ -90,7 +91,13 @@ export const ICONS: Record<Tool | 'fit' | 'settings', ReactNode> = {
 
 type ToolInfo = { tool: Tool | 'fit'; name: string; key: string; help: string }
 
+/** the two ways to move: Pointer (zoom, orbit, pan) and Walk. The other tools keep their keys. */
 export const TOOLS: ToolInfo[] = [
+  { tool: 'pointer', name: 'Pointer', key: 'V', help: 'Scroll to zoom toward the cursor: the point you zoom to becomes the orbit point · drag on the model to orbit it · drag on empty space, Shift-drag or right-drag to pan · click selects · double-click zooms to an object' },
+  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · W A S D or arrows to move · left drag to walk and turn · middle drag forward to rise, back to sink, smoothly · wheel looks up and down · Esc goes back to Pointer' },
+]
+/** every tool, for settings and shortcuts */
+export const ALL_TOOLS: ToolInfo[] = [
   { tool: 'select', name: 'Select', key: TOOL_KEYS.select, help: 'Click an object to select it · Shift adds · double-click zooms to it' },
   { tool: 'orbit', name: 'Orbit', key: TOOL_KEYS.orbit, help: 'Drag to orbit the pivot, horizon stays level · click sets the pivot' },
   { tool: 'freeOrbit', name: 'Free Orbit', key: TOOL_KEYS.freeOrbit, help: 'Drag to rotate freely about the pivot (roll allowed) · leaving it levels the horizon' },
@@ -119,7 +126,7 @@ export function NavToolbar({ ctl, tool, onOpenSettings, settingsOpen }: BarProps
             key={t.tool}
             type="button"
             data-tool={t.tool}
-            className={`nav-tool${active ? ' active' : ''}${t.tool === 'fit' || t.tool === 'walk' || t.tool === 'measure' ? ' sep' : ''}`}
+            className={`nav-tool${active ? ' active' : ''}`}
             aria-label={`${t.name} (${t.key})`}
             aria-pressed={t.tool === 'fit' ? undefined : active}
             onClick={() => (t.tool === 'fit' ? ctl?.fit() : ctl?.setTool(t.tool))}
@@ -319,7 +326,7 @@ export function NavHud({ ctl, tool, settings: s, measure, following, points }: H
           <button type="button" className={`chip${s.gravity ? ' on' : ''}`} onClick={() => ctl?.setSettings({ gravity: !s.gravity, freeMove: s.gravity ? s.freeMove : false })}>Gravity</button>
           <button type="button" className={`chip${s.collision ? ' on' : ''}`} onClick={() => ctl?.setSettings({ collision: !s.collision })}>Collision</button>
           <span className="nav-hud-keys">
-            {s.walkMouse === 'drive' ? 'Left drag: push to walk, sideways to turn · middle drag: rise · right drag: look' : 'W / S move · ← / → turn · A / D sideways · drag to look'}
+            {s.walkMouse === 'drive' ? 'Left drag: walk and turn · middle drag forward: rise, back: sink · right drag: look' : 'W / S move · ← / → turn · A / D sideways · drag to look · middle drag forward: rise, back: sink'}
             {' · '}{s.walkWheel === 'tilt' ? 'wheel tilts' : s.walkWheel === 'step' ? 'wheel steps' : 'wheel speed'} · Shift run{!s.gravity && s.freeMove ? ' · Space up · C down' : ''}
           </span>
         </>

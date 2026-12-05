@@ -552,6 +552,20 @@ export class DesignModel {
     return this.voxelStats
   }
 
+  /** the model's triangles as binary glTF (metres, Y up, the file's own scale corrected), for the spatial engine */
+  async toGlb(): Promise<ArrayBuffer> {
+    const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js')
+    const root = new THREE.Group()
+    root.scale.setScalar(this.scale)
+    for (const { mesh } of this.parts) {
+      const m = new THREE.Mesh(mesh.geometry, new THREE.MeshStandardMaterial({ color: (mesh.material as THREE.MeshStandardMaterial).color ?? 0xb9c2cc }))
+      root.add(m)
+    }
+    const out = await new GLTFExporter().parseAsync(root, { binary: true })
+    root.traverse((o) => { const mm = (o as THREE.Mesh).material as THREE.Material | undefined; mm?.dispose() })
+    return out as ArrayBuffer
+  }
+
   /** draw the triangles or the voxels */
   showVoxels(on: boolean): void {
     this.asVoxels = on && !!this.voxel

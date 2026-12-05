@@ -53,6 +53,7 @@ import TwinView from './components/TwinView'
 import Welcome from './components/Welcome'
 import { primName, primPath, stageTree } from './lib/stage'
 import { toUSDA } from './lib/usd'
+import { voxelizeCloud, type CloudVoxels } from './lib/voxelize'
 import { dayOf, opsStats, planOps, TRUCK } from './viewer/OpsSim'
 import type { SimClock } from './viewer/OpsLayer'
 import { buildTwin, STATUS_COLOUR, type Status as TwinStatus, type TwinAsset } from './lib/twin'
@@ -277,8 +278,13 @@ export default function App() {
 
   // ?voxels=faces draws the old way (one quad per voxel face), for comparison
   const forceFaces = useMemo(() => new URLSearchParams(window.location.search).get('voxels') === 'faces', [])
-  const voxels = useMemo(() => (voxPayload ? new VoxelModel(voxPayload, sceneMatrix, { forceFaces }) : null), [voxPayload, sceneMatrix, forceFaces])
-  useEffect(() => () => voxels?.dispose(), [voxels])
+  const sceneVoxels = useMemo(() => (voxPayload ? new VoxelModel(voxPayload, sceneMatrix, { forceFaces }) : null), [voxPayload, sceneMatrix, forceFaces])
+  // step 1 in the page (3-D perception): the open scan binned into voxels, until the engine's voxels replace it
+  const [percept, setPercept] = useState<CloudVoxels | null>(null)
+  const perceptVoxels = useMemo(() => (percept && !voxPayload ? new VoxelModel(percept.payload, new THREE.Matrix4(), { forceFaces }) : null), [percept, voxPayload, forceFaces])
+  useEffect(() => () => perceptVoxels?.dispose(), [perceptVoxels])
+  const voxels = sceneVoxels ?? perceptVoxels
+  useEffect(() => () => sceneVoxels?.dispose(), [sceneVoxels])
 
   const sceneBoxes = useMemo(() => (sceneDoc ? sceneObjectBoxes(sceneDoc, sceneMatrix) : []), [sceneDoc, sceneMatrix])
   const sceneUnit = sceneDoc?.meta?.units === 'ft' ? M_PER_FT : 1
@@ -908,7 +914,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     const ctl = apiRef.current?.ctl
     if (!ctl) return
     if (ctl.following) ctl.stopPath()
-    if (ctl.tool === 'walk' || ctl.tool === 'fly') ctl.setTool('orbit')
+    if (ctl.tool === 'walk' || ctl.tool === 'fly') ctl.setTool('pointer')
     ctl.animateTo(new THREE.Vector3(...v.pos), new THREE.Quaternion(...v.quat), new THREE.Vector3(...v.up), done, ms)
   }
   const playTour = async () => {
@@ -1059,6 +1065,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
 
   const resetScene = () => {
     setError(null)
+    setPercept(null)
     setResult(null)
     setSelected(null)
     setSelectedScene([])
@@ -1578,8 +1585,25 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const baseName = (fileName ?? 'scene').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w -]+/g, '').trim() || 'scene'
   const labelSource = (id: string) => (corrections[id] ? 'corrected' : confirmed.includes(id) ? 'reviewed' : 'segmentation')
   // a mesh opened on its own can go to the spatial engine as a scan: points -> voxels -> scene graph -> questions
-  const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.file && UPLOAD_ACCEPT.split(',').some((e) => m.file!.name.toLowerCase().endsWith(e))) ?? null : null
-  const analyzeModel = (m: DesignModel) => { if (!m.file) return; autoSegment.current = true; void ingestFile(m.file) }
+  // any model opened on its own (IFC, Revit, glTF…) can go to the spatial engine as a scan:
+  // points -> voxels -> scene graph -> questions. Meshes the engine reads go as they are; others are sent as glTF.
+  const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.placement.visible) ?? designModels[0] ?? null : null
+  const analyzeModel = async (m: DesignModel) => {
+    const direct = m.file && ['.obj', '.stl', '.glb', '.gltf'].some((e) => m.file!.name.toLowerCase().endsWith(e))
+    let file = direct ? m.file! : null
+    if (!file) {
+      setBusy(`Preparing ${m.name} for the spatial engine…`)
+      try {
+        file = new File([await m.toGlb()], `${m.name.replace(/\.[a-z0-9]+$/i, '')}.glb`, { type: 'model/gltf-binary' })
+      } catch (err) {
+        setBusy(null)
+        setError(`Could not prepare ${m.name}: ${err instanceof Error ? err.message : String(err)}`)
+        return
+      }
+    }
+    autoSegment.current = true
+    void ingestFile(file)
+  }
   const exportUSD = () => {
     if (!sceneDoc) return
     void saveFile(`${baseName}.usda`, toUSDA(sceneDoc, { name: fileName ?? baseName, unit: sceneUnit, attrs: (id) => attrs[id], source: labelSource, voxelM: voxels?.voxelSize }), 'text/plain')
@@ -1665,6 +1689,38 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     onDouble: () => frame([k]),
   })
 
+  // ------------------------------------------------------------------ three steps: perceive, understand, reason
+  const canAsk = Boolean(brain || (jobId && apiOk))
+  const perceive = () => {
+    if (cloud) {
+      setBusy('Voxelizing the scan…')
+      window.setTimeout(() => {
+        try { setPercept(voxelizeCloud(cloud)); setShowModel(true); setShowPoints(false); setShowSplats(false) }
+        catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+        finally { setBusy(null) }
+      }, 30)
+      return
+    }
+    designModels.forEach((m, k) => { if (!m.voxel) voxelizeModel(k) })
+  }
+  const voxDone = Boolean(voxels) || designModels.some((m) => m.voxel)
+  const segRunning = segProgress.active || (autoSegment.current && !!busy)
+  const segCan = apiOk === true && (cloud ? !!jobId : !!analyzable)
+  const voxNote = voxels ? `${fmtN(voxels.count)} voxels at ${inches(voxels.voxelSize)}`
+    : designModels.find((m) => m.voxelStats) ? `${fmtN(designModels.find((m) => m.voxelStats)!.voxelStats!.voxels)} voxels` : cloud ? `${fmtN(cloud.count)} points to grid` : `${fmtN(designModels.reduce((a, m) => a + m.triangles, 0))} triangles to grid`
+  const steps: { n: number; title: string; kind: string; note: string; state: 'done' | 'next' | 'running' | 'locked'; can: boolean; button: string; go: () => void }[] = [
+    { n: 1, title: 'Voxelize', kind: '3D perception', note: voxNote,
+      state: voxDone ? 'done' : (busy ?? modelBusy ?? '').startsWith('Voxeliz') ? 'running' : 'next', can: true, button: 'Voxelize', go: perceive },
+    { n: 2, title: 'Segment', kind: '3D scene understanding',
+      note: sceneDoc ? `${sceneDoc.objects.length.toLocaleString()} objects, ${new Set(sceneDoc.objects.map((o) => o.class)).size} classes` : apiOk === false ? 'Needs the spatial engine (offline)' : segRunning ? (segProgress.stage || busy || 'Working…') : 'Objects and their classes',
+      state: sceneDoc ? 'done' : segRunning ? 'running' : voxDone ? 'next' : 'locked', can: segCan, button: 'Segment',
+      go: () => { if (cloud && jobId) void runSegment(); else if (analyzable) void analyzeModel(analyzable) } },
+    { n: 3, title: 'Ask', kind: '3D spatial reasoning', note: canAsk && (sceneDoc || brain) ? 'Clearance, fit, routes, what is where' : 'Any question about the space',
+      state: thread.length ? 'done' : canAsk && (sceneDoc || brain) ? 'next' : 'locked', can: canAsk, button: 'Ask a question',
+      go: () => { askInputRef.current?.focus() } },
+  ]
+  const showSteps = hasModel && !thread.length && !route
+
   const RAIL: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string; gap?: boolean }[] = [
     { id: 'stage', label: 'Stage', show: true, icon: <><path d="M5 4v15.5M5 8.5h4M5 14h4M5 19.5h4" /><rect x="10" y="6.5" width="9.5" height="4" rx="1.2" /><rect x="10" y="12" width="9.5" height="4" rx="1.2" /><circle cx="5" cy="4" r="1.2" /></> },
     { id: 'add', label: 'Add data', show: true, icon: <><path d="M12 4v16M4 12h16" /></>, badge: designModels.length ? String(designModels.length) : undefined },
@@ -1677,7 +1733,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     { id: 'display', label: 'Render', show: hasModel, icon: <path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4" /> },
   ]
   const shownRail = RAIL.filter((k) => k.show)
-  const canAsk = Boolean(brain || (jobId && apiOk))
   const selLabel = one ? `${one.id} · ${nice(one.class)}` : selected ? `${selected.id} · ${selected.label}` : selectedScene.length > 1 ? `${selectedScene.length} prims`
     : selEl ? `${selEl.name}${selEl.category ? ` · ${selEl.category}` : ''}` : null
   const hasSel = Boolean(one || selected || selectedScene.length > 1 || selEl)
@@ -2422,7 +2477,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {analyzable ? sec('Ask about this model', null, (
           <>
             <p className="note">The spatial engine samples the mesh into points, voxelizes it, segments it into objects and builds the scene graph the questions run on. The model is replaced by that version.</p>
-            <button type="button" className="btn reason sm" disabled={!!busy} onClick={() => analyzeModel(analyzable)}>Build a scene graph from {analyzable.name}</button>
+            <button type="button" className="btn reason sm" disabled={!!busy} onClick={() => void analyzeModel(analyzable)}>Build a scene graph from {analyzable.name}</button>
           </>
         )) : null}
         {sec('Reasoning', null, (
@@ -2643,6 +2698,25 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {/* ---------------------------------------------------------------- ask */}
         {hasModel ? (
           <div className={`askdock${askFocus ? ' focused' : ''}`}>
+            {showSteps ? (
+              <ol className="steps" aria-label="From geometry to answers">
+                {steps.map((st) => (
+                  <li key={st.n} className={`step ${st.state}${st.n === 3 ? ' reason' : ''}`}>
+                    <span className="step-n" aria-hidden="true">{st.state === 'done' ? '✓' : st.n}</span>
+                    <div className="step-text">
+                      <strong>{st.title}</strong>
+                      <span className="step-kind">{st.kind}</span>
+                      <span className="step-note">{st.note}</span>
+                    </div>
+                    {st.state === 'next' || st.state === 'running' ? (
+                      <button type="button" className={`btn sm ${st.n === 3 ? 'reason' : 'primary'}`} disabled={st.state === 'running' || !st.can} onClick={st.go}>
+                        {st.state === 'running' ? 'Working…' : st.button}
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
             {thread.length && threadOpen ? (
               <ol className="thread" aria-live="polite" ref={(el) => { if (el) el.scrollTop = el.scrollHeight }}>
                 {thread.map((t, k) => {
