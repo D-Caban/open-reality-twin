@@ -837,6 +837,70 @@ def convert_job(job_id: str, req: ConvertRequest | None = None, wait: bool = Fal
     return _read_meta(job)
 
 
+class GenerateRequest(BaseModel):
+    prompt: str | None = Field(None, max_length=1000)
+    image: str | None = Field(None, max_length=4_400_000)  # data:image/...;base64,... (the web resizes photos)
+    quality: str = Field("fast", pattern="^(fast|detail)$")
+    height_ft: float | None = Field(None, gt=0, le=1000)
+    name: str | None = Field(None, max_length=120)
+    # chosen by the client so it can poll while this request (?wait=true) keeps the instance working
+    job_id: str | None = Field(None, pattern="^[a-f0-9]{12}$")
+
+
+def _generate_worker(job: Path | str, req: dict) -> None:
+    from . import fal
+
+    job = Path(job)
+    _write_meta(job, status="running", stage="sending to fal", started_at=time.time(), error=None)
+    try:
+        last = [0.0]
+
+        def progress(stage: str) -> None:
+            if time.time() - last[0] > 2:
+                last[0] = time.time()
+                _write_meta(job, stage=stage)
+
+        info = fal.generate(job, progress, prompt=req.get("prompt"), image_data_url=req.get("image"),
+                            quality=req.get("quality", "fast"),
+                            height_m=(req["height_ft"] * 0.3048) if req.get("height_ft") else None,
+                            name=req.get("name") or "Generated model")
+        _share(job, "model.glb", "model.json")
+        summary = {k: info[k] for k in ("format", "units", "assumed_unit", "bbox_m", "counts", "warnings", "offset_m")}
+        _write_meta(job, status="converted", stage=None, finished_at=time.time(), model=summary)
+    except Exception as exc:  # noqa: BLE001
+        (job / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        _share(job, "error.log")
+        _write_meta(job, status="failed", stage=None, error=f"Could not generate the model: {exc}")
+
+
+@app.post("/models/generate")
+def generate_model(req: GenerateRequest, wait: bool = False) -> dict[str, Any]:
+    """A text prompt or a photo becomes a textured 3-D model (fal: Hunyuan 3D by default), stored as a model job
+    (poll GET /jobs/{id} until `converted`, then GET model.glb / model.json like any appended model)."""
+    from . import fal
+
+    if not fal.enabled():
+        raise HTTPException(503, "Generative 3-D needs a fal API key on the server (FAL_KEY)")
+    if not (req.prompt or req.image):
+        raise HTTPException(400, "Give a prompt or a photo")
+    if req.image and not req.image.startswith("data:image/"):
+        raise HTTPException(400, "The photo must be a data:image/... URL")
+    job_id = req.job_id or uuid.uuid4().hex[:12]
+    job = DATA_ROOT / job_id
+    if job.exists() or store.names(job_id, "meta.json"):
+        raise HTTPException(409, "That job id is taken")
+    job.mkdir(parents=True)
+    _write_meta(job, job_id=job_id, filename=req.name or (req.prompt or "photo")[:60], kind="model",
+                source="generated", status="queued", stage="waiting for a free worker", created_at=time.time())
+    thread = threading.Thread(target=_in_process, args=(_generate_worker, job, req.model_dump(), "Generation"),
+                              daemon=True)
+    thread.start()
+    if wait:
+        thread.join()
+        return get_job(job_id)
+    return _read_meta(job)
+
+
 @app.get("/jobs/{job_id}/model.glb")
 def get_model_glb(job_id: str) -> FileResponse:
     job = _job_dir(job_id)

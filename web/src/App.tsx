@@ -35,6 +35,8 @@ import {
   putAttached,
   modelFormats,
   runConvert,
+  generateModel,
+  photoDataUrl,
   type ModelFormats,
   type AskResult,
   type Deliverables,
@@ -47,6 +49,7 @@ import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
 import { isSplatFile, SplatLayer, type SplatQuality } from './viewer/SplatLayer'
+import { deviation as measureDeviation, registerModel, type Deviation, type FitResult } from './viewer/ScanFit'
 import { DesignModel, LOCAL_MODEL_EXT, MODEL_BASE, MODEL_SPAN, parseGlb, parseLocalModel, UNIT_NAMES, type ModelInfo, type Placement } from './viewer/DesignModel'
 import {
   CLASS_COLOURS,
@@ -215,6 +218,14 @@ export default function App() {
   const [modelFmts, setModelFmts] = useState<ModelFormats | null>(null)
   const modelInputRef = useRef<HTMLInputElement>(null)
   const attachedFor = useRef<string | null>(null)
+  // generative 3-D (fal) and scan-to-model fitting
+  const [genPrompt, setGenPrompt] = useState('')
+  const [genPhoto, setGenPhoto] = useState<File | null>(null)
+  const [genHeight, setGenHeight] = useState(3)
+  const [genQuality, setGenQuality] = useState<'fast' | 'detail'>('fast')
+  const genPhotoRef = useRef<HTMLInputElement>(null)
+  const [fits, setFits] = useState<Record<string, FitResult>>({})
+  const [dev, setDev] = useState<(Deviation & { model: string; name: string }) | null>(null)
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
   const probeSink = useRef<((h: RayHit | null) => void) | null>(null)
   const onHover = useCallback((h: RayHit | null) => probeSink.current?.(h), [])
@@ -1305,6 +1316,58 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     designModels[k]?.setPlacement(p)
     bumpModels()
   }
+  const generate = async () => {
+    setModelErr(null)
+    const name = genPhoto ? genPhoto.name.replace(/\.[^.]+$/, '') : genPrompt.trim().slice(0, 60)
+    setModelBusy('Sending to fal…')
+    try {
+      const image = genPhoto ? await photoDataUrl(genPhoto) : undefined
+      const id = await generateModel({ prompt: genPhoto ? undefined : genPrompt.trim(), image, quality: genQuality, height_ft: genHeight, name }, (st) => setModelBusy(st))
+      setModelBusy('Loading the generated model…')
+      const { glb, info } = await fetchModel<ModelInfo>(id)
+      addModel(new DesignModel(id, `${name} (generated)`, await parseGlb(glb), info))
+      setGenPrompt('')
+      setGenPhoto(null)
+    } catch (err) {
+      setModelErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setModelBusy(null)
+    }
+  }
+  const fitModel = async (k: number) => {
+    const m = designModels[k]
+    if (!m || !cloud) return
+    setModelErr(null)
+    setModelBusy(`Registering ${m.name} to the scan…`)
+    try {
+      const r = await registerModel(m, cloud, (st) => setModelBusy(st))
+      setFits((f) => ({ ...f, [m.id]: r }))
+      bumpModels()
+    } catch (err) {
+      setModelErr(err instanceof Error ? err.message : String(err))
+      bumpModels()
+    } finally {
+      setModelBusy(null)
+    }
+  }
+  const deviationOf = async (k: number) => {
+    const m = designModels[k]
+    if (!m || !cloud) return
+    setModelBusy(`Measuring ${m.name} against the scan…`)
+    try {
+      const d = await measureDeviation(m, cloud, (st) => setModelBusy(st))
+      setDev({ ...d, model: m.id, name: m.name })
+      setShowPoints(true)
+      setShowSplats(false)
+    } catch (err) {
+      setModelErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setModelBusy(null)
+    }
+  }
+  /** the cloud as drawn: deviation colours replace the scan's own while a heat map is on */
+  const shownCloud = useMemo(() => (cloud && dev && dev.colors.length === cloud.count * 3 ? { ...cloud, colors: dev.colors } : cloud), [cloud, dev])
+  useEffect(() => { setDev(null) }, [cloud])
   const removeModel = (k: number) => {
     const m = designModels[k]
     if (!m) return
@@ -1484,7 +1547,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     >
       <SceneViewer
         toolsOpen={toolsOpen}
-        cloud={cloud}
+        cloud={shownCloud}
         splat={splat}
         showSplats={showSplats}
         splatQuality={splatQuality}
@@ -1649,6 +1712,33 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               <div className="row">
                 <button type="button" className="small" disabled={!!modelBusy} onClick={() => modelInputRef.current?.click()}>Append model…</button>
               </div>
+              <details className="gen-box" open={!designModels.length}>
+                <summary>Generate a 3-D model (photo or text)</summary>
+                <input ref={genPhotoRef} type="file" accept="image/jpeg,image/png,image/webp" hidden
+                  onChange={(e) => { setGenPhoto(e.target.files?.[0] ?? null); e.target.value = '' }} />
+                <textarea rows={2} placeholder="e.g. a steel pallet rack, 3 bays" value={genPrompt} disabled={!!genPhoto}
+                  onChange={(e) => setGenPrompt(e.target.value)} />
+                <div className="row">
+                  <button type="button" className="secondary small" onClick={() => genPhotoRef.current?.click()}>{genPhoto ? `Photo: ${genPhoto.name}` : 'Use a photo…'}</button>
+                  {genPhoto ? <button type="button" className="secondary small" onClick={() => setGenPhoto(null)}>Clear photo</button> : null}
+                </div>
+                <div className="model-grid">
+                  <label>Height (ft)
+                    <NumField step={0.5} value={genHeight} onCommit={(v) => setGenHeight(Math.max(0.1, v))} />
+                  </label>
+                  <label>Detail
+                    <select value={genQuality} onChange={(e) => setGenQuality(e.target.value as 'fast' | 'detail')}>
+                      <option value="fast">Fast (60k triangles)</option>
+                      <option value="detail">Detail (250k triangles)</option>
+                    </select>
+                  </label>
+                </div>
+                <button type="button" className="small" disabled={!!modelBusy || (!genPhoto && !genPrompt.trim()) || modelFmts?.generate_enabled === false}
+                  onClick={() => void generate()}>Generate</button>
+                {modelFmts?.generate_enabled === false ? (
+                  <p className="muted-note small-print">Needs a fal API key on the server: add FAL_KEY to the Vercel project (fal.ai/dashboard/keys). Generations are billed to that fal account.</p>
+                ) : <p className="muted-note small-print">Hunyuan 3D on fal: a textured model, stood on the floor at the height you give.</p>}
+              </details>
               {modelBusy ? (
                 <div className="progress-block" aria-live="polite">
                   <div className="progress-label"><span>{modelBusy}</span><span>…</span></div>
@@ -1698,10 +1788,33 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                       <button type="button" className="secondary small" title="The model's own coordinates (georeferenced files that share the scan's frame)"
                         onClick={() => placeModel(k, { x: 0, y: 0, z: 0, rot: 0 })}>File coordinates</button>
                       <button type="button" className="secondary small" onClick={() => setFlyTo({ box: m.worldBox(), n: Date.now() })}>Zoom to</button>
+                      <button type="button" className="secondary small" disabled={!cloud || !!modelBusy} title="Scan-to-model registration: heading search, then iterative closest point (ICP), kept level"
+                        onClick={() => void fitModel(k)}>Fit to scan (ICP)</button>
+                      <button type="button" className="secondary small" disabled={!cloud || !!modelBusy} title="As-built vs design: every scan point's distance to the model, as a heat map"
+                        onClick={() => void deviationOf(k)}>Deviation</button>
                       {m.info.assumed_unit && !m.id.startsWith('local-') && pl.unit !== m.info.units ? (
                         <button type="button" className="secondary small" title="Read the file again in this unit (keeps the scale exact)" onClick={() => void reconvertModel(k, pl.unit)}>Re-read in {pl.unit}</button>
                       ) : null}
                     </div>
+                    {fits[m.id] ? (
+                      <p className="muted-note">
+                        Fitted: {fits[m.id].rms < 0.0254 * 12 ? `${(fits[m.id].rms / 0.0254).toFixed(2)}″` : feet(fits[m.id].rms)} RMS ·{' '}
+                        {Math.round(fits[m.id].inliers * 100)}% of scan samples on the model · turned {Math.round(fits[m.id].rot)}°
+                      </p>
+                    ) : null}
+                    {dev && dev.model === m.id ? (
+                      <div className="dev-legend">
+                        <div className="dev-head"><strong>Deviation from {m.name}</strong>
+                          <button type="button" className="pop-close" aria-label="Clear deviation" onClick={() => setDev(null)}>×</button></div>
+                        {dev.bands.map((b) => (
+                          <div key={b.label} className="dev-row">
+                            <span className="dev-swatch" style={{ background: b.color }} />
+                            <span>{b.label}</span>
+                            <b>{dev.evaluated ? Math.round((b.count / dev.evaluated) * 1000) / 10 : 0}%</b>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                     <details className="props">
                       <summary>Categories</summary>
                       <ul className="model-cats">

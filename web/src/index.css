@@ -1113,3 +1113,14 @@ button.small.on { background: rgba(74, 163, 223, 0.32); color: #fff; }
 .facts dd.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; overflow-wrap: anywhere; }
 .muted-note.warn { color: #f2ad4c; }
 .muted-note.small-print { font-size: 0.78rem; }
+
+/* generative 3-D and deviation legend */
+.gen-box { display: grid; gap: 0.45rem; padding: 0.55rem 0.65rem; border: 1px dashed rgba(255, 255, 255, 0.16); border-radius: 12px; }
+.gen-box[open] { gap: 0.5rem; }
+.gen-box summary { cursor: pointer; font-weight: 600; }
+.gen-box textarea { width: 100%; resize: vertical; font: inherit; color: inherit; background: rgba(0, 0, 0, 0.25); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; padding: 0.4rem 0.5rem; }
+.dev-legend { display: grid; gap: 0.2rem; padding: 0.5rem; border-radius: 10px; background: rgba(0, 0, 0, 0.25); font-size: 0.85rem; }
+.dev-head { display: flex; justify-content: space-between; align-items: center; }
+.dev-row { display: grid; grid-template-columns: 0.9rem 1fr auto; gap: 0.45rem; align-items: center; }
+.dev-swatch { width: 0.8rem; height: 0.8rem; border-radius: 3px; }
+.dev-row b { font-variant-numeric: tabular-nums; font-weight: 500; }

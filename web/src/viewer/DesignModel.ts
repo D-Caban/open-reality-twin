@@ -105,7 +105,7 @@ export class DesignModel {
     }
 
     // ---- triangles, merged by material look
-    const groups = new Map<string, { geos: THREE.BufferGeometry[]; els: number[]; color: THREE.Color; opacity: number }>()
+    const groups = new Map<string, { geos: THREE.BufferGeometry[]; els: number[]; color: THREE.Color; opacity: number; map: THREE.Texture | null }>()
     const segs: number[] = []
     const segEl: number[] = []
     root.traverse((o) => {
@@ -118,21 +118,27 @@ export class DesignModel {
         const ranges = src.groups.length && Array.isArray(mesh.material) ? src.groups : [{ start: 0, count: src.index ? src.index.count : src.getAttribute('position').count, materialIndex: 0 }]
         const full = new THREE.BufferGeometry()
         full.setAttribute('position', src.getAttribute('position'))
+        // textured meshes (photogrammetry, AI-generated models) keep their UVs and texture
+        const textured = mats.some((m) => (m as THREE.MeshStandardMaterial | undefined)?.map) && !!src.getAttribute('uv')
+        if (textured) full.setAttribute('uv', src.getAttribute('uv'))
         if (src.index) full.setIndex(src.index)
         const flat = full.toNonIndexed()
         flat.applyMatrix4(mesh.matrixWorld)
         const pos = flat.getAttribute('position') as THREE.BufferAttribute
+        const uv = textured ? (flat.getAttribute('uv') as THREE.BufferAttribute) : null
         for (const r of ranges) {
           const m = mats[r.materialIndex ?? 0] as THREE.MeshStandardMaterial | undefined
           const color = m && 'color' in m && m.color ? m.color.clone() : new THREE.Color(0xb8bcc4)
           const opacity = m?.transparent ? m.opacity ?? 1 : 1
-          const sig = `${color.getHexString()}|${opacity.toFixed(2)}`
+          const map = uv ? m?.map ?? null : null
+          const sig = `${color.getHexString()}|${opacity.toFixed(2)}|${map ? map.uuid : '-'}`
           const start = Math.max(0, r.start), end = Math.min(pos.count, r.start + r.count)
           if (end - start < 3) continue
           const g = new THREE.BufferGeometry()
           g.setAttribute('position', new THREE.BufferAttribute((pos.array as Float32Array).slice(start * 3, end * 3), 3))
+          if (map && uv) g.setAttribute('uv', new THREE.BufferAttribute((uv.array as Float32Array).slice(start * 2, end * 2), 2))
           let bucket = groups.get(sig)
-          if (!bucket) groups.set(sig, (bucket = { geos: [], els: [], color, opacity }))
+          if (!bucket) groups.set(sig, (bucket = { geos: [], els: [], color, opacity, map }))
           bucket.geos.push(g)
           for (let t = 0; t < (end - start) / 3; t++) bucket.els.push(el)
         }
@@ -156,7 +162,7 @@ export class DesignModel {
         }
       }
     })
-    for (const { geos, els, color, opacity } of groups.values()) {
+    for (const { geos, els, color, opacity, map } of groups.values()) {
       const geo = geos.length === 1 ? geos[0] : mergeGeometries(geos, false)
       if (!geo) continue
       if (geos.length > 1) geos.forEach((g) => g.dispose())
@@ -164,7 +170,7 @@ export class DesignModel {
       geo.computeBoundingBox()
       geo.computeBoundingSphere()
       const mat = new THREE.MeshStandardMaterial({
-        color, roughness: 0.82, metalness: 0.02, side: THREE.DoubleSide,
+        color, map, roughness: 0.82, metalness: 0.02, side: THREE.DoubleSide,
         transparent: opacity < 0.99, opacity, depthWrite: opacity >= 0.99,
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
       })
