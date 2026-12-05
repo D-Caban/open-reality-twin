@@ -58,6 +58,26 @@ with [Spark](https://sparkjs.dev) (three.js, MIT), in the same scene as the voxe
   PlayCanvas splat-transform, about a tenth of a 3DGS `.ply`.
 - *Sample splats* (Scan & files) opens a small synthetic splat room.
 
+## Live twin (operations)
+
+**Live twin** on the rail (opens with the sample warehouse) turns the scan into an operating digital twin, in the
+spirit of NVIDIA Omniverse operations twins:
+
+- **Equipment from the scan**: the systems and objects the scan found (supply / return air, sprinklers, lighting,
+  electrical tray and conduit, racks with their real slot occupancy, forklifts) plus the equipment that runs them
+  (switchboard and meter, air-handler drive, building controller, fire panel, dock PLC), placed by the entrance
+  when the scan does not show it.
+- **Live readings and status** in imperial units (kW, A, V, °F, CFM, in/s, psi, fc, mph): KPIs across the top,
+  pins on the 3-D model, equipment that needs attention lit up in amber / red.
+- **Timeline**: replay the last 24 hours at 60× or 600×; alarms and warnings are ticks on the track and a list.
+- **Product data**: each piece of equipment is linked to a real Siemens article (SENTRON PAC3220, SINAMICS G120X,
+  Desigo PXC7, Cerberus PRO FC724, SIMATIC S7-1500); its technical datasheet comes live from the public Siemens MCP
+  Server (`GET /siemens/datasheet/{article}`, `GET /siemens/search?q=`; no key).
+
+Readings are simulated (repeatable, with a daily profile and realistic faults: an afternoon fan-vibration rise, a
+forklift running low, a night-time riser pressure dip) until a live feed is connected; `TelemetryFeed` in
+`web/src/lib/twin.ts` takes pushed values that override the simulation sensor by sensor.
+
 ## Scan vs model, and generated models
 
 On each appended model's card (Models panel):
@@ -157,6 +177,7 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `APS_CLIENT_ID` / `APS_CLIENT_SECRET` | — | Autodesk Platform Services: Revit, Navisworks, DWG and other closed formats (optional) |
 | `APS_REGION` / `APS_BUCKET` | `US` / derived | APS data region and the transient bucket models are uploaded to |
 | `HF_TOKEN` | — | Hugging Face token: bigger free quota for photo / text to 3-D (optional) |
+| `ORT_SIEMENS_MCP` | `https://mcp.siemens.com/mcp` | Siemens product data for the live twin (`off` disables) |
 | `FAL_KEY` | — | fal API key: paid, faster photo / text to 3-D (optional; used instead of Hugging Face when set) |
 
 ### Deploy (Vercel)

@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
+import { Html } from '@react-three/drei'
 import * as THREE from 'three'
 import type { PlyCloud } from '../lib/ply'
 import { NavigationController, type NavSettings, type Tool } from '../nav/NavigationController'
@@ -105,6 +106,9 @@ export type ViewerProps = {
   highlightMarkers: THREE.Vector3[]
   objectBounds: (pick: Pick) => THREE.Box3 | null
   onPick: (pick: Pick, mods: { shift: boolean; ctrl: boolean }) => void
+  /** live-twin equipment pins (world positions) */
+  twinMarkers?: { id: string; pos: THREE.Vector3; label: string; colour: string; selected?: boolean }[]
+  onTwinMarker?: (id: string) => void
 }
 
 type Built = { index: SpatialIndex | null; ms: number }
@@ -843,6 +847,14 @@ export function SceneViewer(props: ViewerProps) {
       >
         <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
+        {(props.twinMarkers ?? []).map((m) => (
+          <Html key={m.id} position={m.pos} center zIndexRange={[4, 0]} style={{ pointerEvents: 'none' }}>
+            <button type="button" className={`twin-pin${m.selected ? ' sel' : ''}`} style={{ ['--pin' as string]: m.colour, pointerEvents: 'auto' }}
+              onClick={() => props.onTwinMarker?.(m.id)} title={m.label}>
+              <i /><span>{m.label}</span>
+            </button>
+          </Html>
+        ))}
         <WorkOverlay measures={measures} pending={pending} layoutBox={props.layoutBox} route={props.route} crop={props.crop} pins={props.pins} callouts={props.callouts} clashBox={props.clashBox} />
       </Canvas>
       {empty ? null : (

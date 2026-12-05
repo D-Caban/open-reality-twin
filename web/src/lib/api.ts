@@ -351,3 +351,10 @@ export async function photoDataUrl(file: File, max = 1280): Promise<string> {
   c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height)
   return c.toDataURL('image/jpeg', 0.9)
 }
+
+export type SiemensDatasheet = { article: string; title: string; url: string; pdf?: string | null; rows: string[][]; source: string }
+
+/** a Siemens article's technical datasheet, through the API (Siemens MCP Server) */
+export async function siemensDatasheet(article: string): Promise<SiemensDatasheet> {
+  return okJson(await fetch(`${API_BASE}/siemens/datasheet/${encodeURIComponent(article)}`, { signal: AbortSignal.timeout(60000) }))
+}

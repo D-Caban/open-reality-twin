@@ -780,6 +780,34 @@ class ConvertRequest(BaseModel):
     unit: str | None = Field(None, pattern="^(m|mm|cm|dm|in|ft|yd|km|mi|um)$")  # override when the file does not say
 
 
+@app.get("/siemens/datasheet/{article}")
+def siemens_datasheet(article: str) -> dict[str, Any]:
+    """Technical datasheet of a Siemens article (MLFB), from the public Siemens MCP Server; cached for a day."""
+    from . import siemens
+
+    if not siemens.enabled():
+        raise HTTPException(503, "Siemens lookups are turned off on this server")
+    try:
+        return siemens.datasheet(article)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — the remote service is down or slow
+        raise HTTPException(502, f"Siemens product data unavailable: {exc}") from exc
+
+
+@app.get("/siemens/search")
+def siemens_search(q: str, n: int = 8) -> dict[str, Any]:
+    """Siemens catalog articles (article numbers) matching a query, from the Siemens MCP Server."""
+    from . import siemens
+
+    if not siemens.enabled():
+        raise HTTPException(503, "Siemens lookups are turned off on this server")
+    try:
+        return {"articles": siemens.search_articles(q, n)}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"Siemens search unavailable: {exc}") from exc
+
+
 @app.get("/models/formats")
 def model_formats() -> dict[str, Any]:
     """Model formats this server reads natively, and the Autodesk ones it reads when APS is configured."""
