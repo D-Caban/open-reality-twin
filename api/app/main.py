@@ -62,7 +62,9 @@ class SegmentRequest(BaseModel):
     plane_dist: float = Field(0.03, gt=0)
     min_object_points: int = Field(80, ge=10)
     max_objects: int = Field(40, ge=1, le=200)
-    method: str = Field("graph", pattern="^(graph|dbscan)$")
+    # graph / dbscan: a scan, clustered and classified from its geometry; bim: a design model (IFC, Revit,
+    # DXF, glTF ...) converted on this job, segmented by its own elements and classes (seg3d.bim)
+    method: str = Field("graph", pattern="^(graph|dbscan|bim)$")
     skip_downsample: bool = True
     voxel: float = 0.0
     up_axis: str = Field("auto", pattern="^(auto|-?[xyz])$")
@@ -86,6 +88,11 @@ def _ft_in(m: float) -> str:
     return f"{ft}′ {inch}″" if ft else f"{inch}″"
 
 
+def _len_ft(m: float) -> str:
+    """A length: feet and inches, or decimal feet over 30 m."""
+    return f"{m / 0.3048:,.1f} ft" if m >= 30 else _ft_in(m)
+
+
 def answer_to_imperial(text: str) -> str:
     """Metres in an answer -> feet and inches (lengths over 30 m in feet), m² -> sq ft, cm / mm -> inches."""
     import re
@@ -94,10 +101,16 @@ def answer_to_imperial(text: str) -> str:
         return f"{round(float(mt.group(1)) * 10.7639):,} sq ft"
 
     def lin(mt):
-        v = float(mt.group(1))
-        return f"{v / 0.3048:,.1f} ft" if v >= 30 else _ft_in(v)
+        return _len_ft(float(mt.group(1)))
 
     text = re.sub(_NUM + r"\s?(?:m²|m2|sq\.? ?m)\b", sq, text)
+    # "16.73×1.07×9.66 m": three sides, all metres (before the two-sided rule takes the last two)
+    text = re.sub(_NUM + r"\s?([×x])\s?" + _NUM + r"\s?[×x]\s?" + _NUM + r"\s?m\b(?![/²])",
+                  lambda mt: " ".join([_len_ft(float(mt.group(1))), mt.group(2), _ft_in(float(mt.group(3))), mt.group(2),
+                                       _ft_in(float(mt.group(4)))]), text)
+    # plan positions "at (22.53, 44.66)" (metres, no unit) -> feet
+    text = re.sub(r"\bat \(" + _NUM + r", " + _NUM + r"\)",
+                  lambda mt: f"at ({float(mt.group(1)) / 0.3048:.1f} ft, {float(mt.group(2)) / 0.3048:.1f} ft)", text)
     # "3.96 × 3.05 m": both sides are metres
     text = re.sub(_NUM + r"\s?([×x])\s?" + _NUM + r"\s?m\b(?![/²])",
                   lambda mt: f"{_ft_in(float(mt.group(1)))} {mt.group(2)} {_ft_in(float(mt.group(3)))}", text)
@@ -373,6 +386,131 @@ def _segment_worker(job: Path | str, req: SegmentRequest | dict) -> None:
             _write_meta(job, status="failed", stage=None, error=f"Segmentation failed: {exc}")
 
 
+def _bim_in_process(job: Path, req: SegmentRequest) -> None:
+    _in_process(_bim_worker, job, req.model_dump())
+
+
+def _bim_voxel_size(shown: list, span: float, origin: Any, voxel_points: Any, target: float = 1.7e6) -> float:
+    """The voxel size that gives about `target` voxels (what a browser draws smoothly, phones included).
+
+    Two cheap coarse passes measure how the count grows as the voxels shrink (n ~ vs^-a: a is near 2 for
+    walls and slabs, less while racks and pipes are still thinner than a voxel), and the size is read off
+    that curve, so the full pass usually runs once."""
+    import numpy as np
+
+    vs0 = max(span / 150.0, 0.3)
+    n0 = len(voxel_points(shown, vs0, origin)[0])
+    n1 = len(voxel_points(shown, vs0 / 2, origin)[0])
+    a = float(np.clip(np.log(max(n1, 1) / max(n0, 1)) / np.log(2.0), 1.2, 2.4))
+    vs = (vs0 / 2) * (max(n1, 1) / target) ** (1.0 / a)
+    vs = float(np.clip(vs, 0.0254, 0.5))
+    return max(vs, min(span / 1500.0, 0.0254 * 6))  # no finer than the model needs
+
+
+def _bim_worker(job: Path | str, req: SegmentRequest | dict) -> None:
+    """A converted design model -> scene graph from its own elements (no clustering, classes kept), then the
+    same voxel model, knowledge graph and object exports as a scan."""
+    import numpy as np
+
+    job = Path(job)
+    req = req if isinstance(req, SegmentRequest) else SegmentRequest(**req)
+    job_id = job.name
+    _write_meta(job, status="running", stage="sampling the model's elements", started_at=time.time(), error=None)
+    try:
+        for rel in ("model.glb", "model.json"):
+            if not (job / rel).exists():
+                _local(job, rel)
+        from seg3d.bim import sample_model, voxel_points
+        from seg3d.formats import Cloud, write_ply
+        from seg3d.orient import UpAxis
+        from seg3d.scene import build_scene
+
+        info = json.loads((job / "model.json").read_text(encoding="utf-8"))
+        s = sample_model(job / "model.glb", info, max_points=min(req.max_points, 900_000))
+        # triangles to voxels, element by element: the voxel model, and dense rack geometry for levels and slots
+        _write_meta(job, stage="voxelizing the model's triangles")
+        span = float(np.ptp(s.points, axis=0).max())
+        shown = [(k, t) for k, t in s.tris if s.parts[k]["label"] != "ceiling"]
+        # the voxel size for about 1.7 M voxels (what a browser draws smoothly, phones included): count the
+        # voxels of a quick coarse pass, then scale (surface voxels grow with 1 / vs²)
+        origin = s.points.min(0) - 0.6
+        vs = _bim_voxel_size(shown, span, origin, voxel_points)
+        for _ in range(3):
+            centres, owner = voxel_points(shown, vs, origin)
+            if len(centres) <= 2_000_000:
+                break
+            vs *= float(np.sqrt(len(centres) / 1.7e6)) * 1.04
+        # racks at 4 in, on their own: beam levels and pallet positions need the finer grid
+        racks = [(k, t) for k, t in s.tris if s.parts[k]["label"] == "rack"]
+        if racks:
+            rc, ro = voxel_points(racks, 0.1016, origin)
+            for k, _ in racks:
+                s.parts[k]["dense"] = rc[ro == k]
+        # the sampled points are this job's point cloud (preview, per-object PLYs)
+        write_ply(job / "converted.ply", Cloud(points=s.points, colors=s.colors.astype(np.float32)))
+        _share(job, "converted.ply")
+        _write_meta(job, stage="building scene graph")
+        up = UpAxis(np.array([0.0, 0.0, 1.0]), np.eye(3), "model")
+        scene, lab = build_scene(s.points, up=up, structure=s.structure, parts=(s.part_idx, s.parts), labelled=True,
+                                 include_voxels=False, name=str(info.get("source") or job_id))
+        scene["meta"]["pipeline"] = "BIM elements (seg3d.bim): one object per element, classes from the model"
+        scene["meta"]["units"] = "m"
+        scene["meta"]["bim"] = {**s.info, "format": info.get("format"), "left_out": s.skipped}
+        (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":"), default=str), encoding="utf-8")
+        _write_meta(job, stage="building voxel model")
+        try:
+            # each voxel takes the class its element ended up with in the scene graph (exterior walls,
+            # partitions, the floor, MEP...), and the element's colour
+            n = len(s.parts)
+            pair = s.part_idx.astype(np.int64) * 256 + lab.astype(np.int64)
+            hist = np.bincount(pair, minlength=n * 256).reshape(n, 256)
+            part_cls = hist.argmax(1).astype(np.uint8)
+            part_col = np.zeros((n, 3))
+            part_col[s.part_idx] = s.colors
+            from seg3d.scene.render import voxel_payload
+
+            # and the object it became (its scene graph index), so a click on a voxel selects the element
+            part_obj = np.full(n, -1, np.int32)
+            pid = {pm["id"]: k for k, pm in enumerate(s.parts)}
+            for j, o in enumerate(scene["objects"]):
+                for p_id in o.get("parts") or []:
+                    k = pid.get(p_id)
+                    if k is not None and part_obj[k] < 0:
+                        part_obj[k] = j
+            vox = voxel_payload(centres, part_cls[owner], scene, colors=part_col[owner], vs=vs, obj=part_obj[owner],
+                                exact=True)
+            vox["frame"] = {"rotation_to_zup": scene["frame"]["rotation_to_zup"], "floor_z_m": scene["envelope"]["floor_z"]}
+            (job / "voxels.json").write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            (job / "voxels.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+        _write_meta(job, stage="building knowledge graph")
+        try:
+            _write_knowledge(job)
+        except Exception as exc:  # noqa: BLE001
+            (job / "knowledge.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+        _write_meta(job, stage="exporting objects")
+        try:
+            from seg3d.scene.extras import write_object_plys
+
+            final = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+            write_object_plys(s.points, s.colors, lab, final, job)
+        except Exception as exc:  # noqa: BLE001
+            (job / "objects.error.log").write_text(f"{exc}\n{traceback.format_exc()}", encoding="utf-8")
+        manifest = {"is_gaussian": False, "working_points": int(len(s.points)), "object_count": len(scene["objects"]),
+                    "structure_count": len(s.structure), "selectable_count": len(scene["objects"]),
+                    "up_axis": up.to_dict(), "objects": []}
+        result = _public_result(job_id, manifest, job / "selectables", scene, None)
+        (job / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+        if store.enabled():
+            _write_meta(job, stage="saving results")
+            store.put_tree(job, skip=tuple(p.name for p in job.glob("source.*")) + ("meta.json",))
+        _write_meta(job, status="segmented", stage=None, finished_at=time.time())
+    except Exception as exc:  # noqa: BLE001
+        (job / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        _share(job, "error.log")
+        _write_meta(job, status="failed", stage=None, error=f"Segmentation failed: {exc}")
+
+
 def _write_voxels(job: Path, points: Any, colors: Any, lab: Any, scene: dict) -> None:
     """VoxelMind voxel model (feet, scene frame) plus the transform back to the scan's frame."""
     import numpy as np
@@ -602,8 +740,13 @@ def segment_job(job_id: str, req: SegmentRequest | None = None, wait: bool = Fal
         (job / stale).unlink(missing_ok=True)
     shutil.rmtree(job / "deliverables", ignore_errors=True)
     shutil.rmtree(job / "objects", ignore_errors=True)
+    bim = body.method == "bim" or meta.get("kind") == "model"
+    if bim and not ((job / "model.glb").exists() or _local(job, "model.glb")):
+        raise HTTPException(400, "Convert the model on this job first (POST /jobs/{id}/convert)")
+    if bim:
+        body = body.model_copy(update={"method": "bim"})
     _write_meta(job, status="queued", stage="waiting for a free worker", error=None)
-    thread = threading.Thread(target=_segment_in_process, args=(job, body), daemon=True)
+    thread = threading.Thread(target=_bim_in_process if bim else _segment_in_process, args=(job, body), daemon=True)
     thread.start()
     if wait:
         thread.join()
@@ -634,6 +777,10 @@ def preview_ply(job_id: str) -> FileResponse:
     sources = list(job.glob("source.*"))
     if not sources:
         raise HTTPException(404, "No uploaded source file on this job")
+    # a design model segmented by its elements: the points it was sampled into
+    sampled = job / "converted.ply"
+    if _read_meta(job).get("kind") == "model" and (sampled.exists() or _local(job, "converted.ply")):
+        return FileResponse(sampled, media_type="application/octet-stream", filename="preview.ply")
     try:
         path = _ensure_ply(job, sources[0])
     except Exception as exc:  # noqa: BLE001

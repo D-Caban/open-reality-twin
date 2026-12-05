@@ -2,7 +2,7 @@
 
 Two modes, same tools and same numbers:
   * "claude"  — Claude picks tools (Anthropic Messages API, tool use). Used when
-                ANTHROPIC_API_KEY is set. Model: VOXELMIND_MODEL (default claude-sonnet-5-5).
+                ANTHROPIC_API_KEY is set. Model: VOXELMIND_MODEL (default claude-fable-5-2).
   * "rules"   — deterministic keyword router. Always available, no network.
 """
 
@@ -18,7 +18,7 @@ from typing import Any
 from .tools import TOOL_DEFS, SceneTools, collect_highlights
 
 API_URL = "https://api.anthropic.com/v1/messages"
-DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_MODEL = "claude-fable-5-2"
 
 
 def system_prompt(tools: SceneTools) -> str:
@@ -206,6 +206,14 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
         r = T.rack_utilization(id=oid, level=lv)
         if not r["racks"]:
             return done(["rack_utilization"], [r], "No pallet racks were detected in this scan.")
+        if len(r["racks"]) > 6:  # many racks: the totals, then the fullest and emptiest
+            occ, tot = sum(x["occupied"] for x in r["racks"]), sum(x["total"] for x in r["racks"])
+            by = sorted(r["racks"], key=lambda x: -x["utilization"])
+            pc = lambda x: f"{x['id']} {round(x['utilization'] * 100)}%"  # noqa: E731
+            return done(["rack_utilization"], [r], f"{len(r['racks'])} racks hold {occ:,} of {tot:,} slots "
+                        f"({round(occ / max(tot, 1) * 100)}% full){' on level ' + str(lv) if lv else ''}. "
+                        f"Fullest: {', '.join(pc(x) for x in by[:3])}. Emptiest: {', '.join(pc(x) for x in by[-3:][::-1])}. "
+                        "Ask about one rack (e.g. R3) for its levels and empty slots.")
         return done(["rack_utilization"], [r], "\n".join(
             f"{x['id']}: {x['occupied']}/{x['total']} slots ({round(x['utilization'] * 100)}%), {x['bays']} bays × "
             f"{x['levels']} levels{' × 2 sides' if x['sides'] > 1 else ''}. By level: "
@@ -223,14 +231,22 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
                     + f"\nDoors: {sum(d['passable'] for d in r['doors'])} of {len(r['doors'])} wide enough.")
     if re.search(r"door|dock|opening", s):
         r = T.get_doors()
-        return done(["get_doors"], [r], f"{len(r['doors'])} wall openings: " + "; ".join(
-            f"{d['id']} {d['width']} m wide × {d['height']} m high at x={d['center'][0]}" for d in r["doors"]) + ".")
+        ds = r["doors"]
+        if len(ds) > 8:  # many openings: group them by size
+            groups: dict[tuple, list[str]] = {}
+            for d in ds:
+                groups.setdefault((round(d["width"], 1), round(d["height"], 1)), []).append(d["id"])
+            return done(["get_doors"], [r], f"{len(ds)} wall openings: " + "; ".join(
+                f"{len(ids)} opening{'s' if len(ids) != 1 else ''} {w} m wide by {h} m high ({', '.join(ids[:4])}{', …' if len(ids) > 4 else ''})"
+                for (w, h), ids in sorted(groups.items(), key=lambda kv: -len(kv[1]))) + ".")
+        return done(["get_doors"], [r], f"{len(ds)} wall openings: " + "; ".join(
+            f"{d['id']} {d['width']} m wide × {d['height']} m high at ({d['center'][0]}, {d['center'][1]})" for d in ds) + ".")
     if re.search(r"staging|open floor|free floor|space for|room for|area", s):
         w, d = (nums[0], nums[1]) if len(nums) >= 2 else (4.0, 3.0)
         r = T.find_free_floor(width=w, depth=d, limit=5)
         return done(["find_free_floor"], [r], f"{r['found']} open floor area{'s' if r['found'] != 1 else ''} of {w:g} × {d:g} m "
                     "(0.25 m margin): " + "; ".join(f"x {a['x_min']}–{a['x_max']}, y {a['y_min']}–{a['y_max']}" for a in r["areas"]) + ".")
-    if re.search(r"headroom|clearance|height above|ceiling", s):
+    if re.search(r"headroom|clearance|clear height|height above|ceiling|how (tall|high) is (the )?(building|hall|warehouse|space)", s):
         if oid and oid in T.by_id:
             o = T.get_object(oid)
             fz = S["envelope"]["floor_z"]
@@ -254,9 +270,15 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
                          (r"furniture", "furniture", "furniture objects")):
         if re.search(pat, s) and not oid:
             r = T.list_objects(**{"class": c})
-            return done(["list_objects"], [r], f"{len(r['objects'])} {word}" + (": " + "; ".join(
+            obs = r["objects"]
+            if obs and re.search(r"how many|count|number of", s):  # a count: the number and the ids, not every size
+                ids = [o["id"] for o in obs]
+                return done(["list_objects"], [r], f"{len(obs)} {word}: {', '.join(ids[:12])}"
+                            f"{f' and {len(ids) - 12} more' if len(ids) > 12 else ''}. Ask about any one for its size and position.")
+            more = f"; and {len(obs) - 8} more (ask about any by its id)" if len(obs) > 8 else ""
+            return done(["list_objects"], [r], f"{len(obs)} {word}" + (": " + "; ".join(
                 f"{o['id']} at ({o['centroid'][0]}, {o['centroid'][1]}), {o['dims']['length']}×{o['dims']['depth']}×{o['dims']['height']} m"
-                for o in r["objects"]) if r["objects"] else "") + ".")
+                for o in obs[:8]) + more if obs else "") + ".")
     if oid and oid in T.spaces:
         r = T.get_relationships(oid)
         sp = T.spaces[oid]
@@ -286,6 +308,27 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
                 f"{racks} Ask about rooms, routes, accessibility, wall areas, utilization, aisles, doors or open floor.")
 
 
+# a question that asks two things ("what is the clear height and how many racks are there?") is two questions
+_SPLIT = re.compile(r"\?\s+|;\s*|,?\s+and\s+(?=(?:what|how|where|which|who|is|are|does|do|can|list|show|find|count)\b)", re.I)
+
+
+def ask_rules_multi(question: str, T: SceneTools) -> dict[str, Any]:
+    """The rules, once per part of a compound question (each part must find its own answer)."""
+    parts = [p.strip(" ?.") for p in _SPLIT.split(question) if p and len(p.strip(" ?.")) > 3]
+    if len(parts) < 2:
+        return ask_rules(question, T)
+    outs = [ask_rules(p, T) for p in parts[:4]]
+    if any(o["tools"] == ["get_scene_summary"] and o["answer"].startswith("This ") for o in outs):
+        return ask_rules(question, T)  # a part the rules do not understand: answer the whole as before
+    first = outs[0]
+    for o in outs[1:]:
+        first["tools"] += o["tools"]
+        first["results"] += o["results"]
+        first["trace"] += o["trace"]
+    first["answer"] = "\n\n".join(o["answer"] for o in outs)
+    return first
+
+
 def ask(question: str, scene: dict[str, Any], *, history: list[dict] | None = None, mode: str = "auto") -> dict[str, Any]:
     """Answer a question. mode: auto (Claude if a key is set, else rules) | claude | rules."""
     T = SceneTools(scene)
@@ -296,9 +339,9 @@ def ask(question: str, scene: dict[str, Any], *, history: list[dict] | None = No
         except Exception as exc:  # noqa: BLE001 — fall back, but say why
             if mode == "claude":
                 raise
-            out = ask_rules(question, T)
+            out = ask_rules_multi(question, T)
             out["fallback_reason"] = str(exc)[:200]
     if out is None:
-        out = ask_rules(question, T)
+        out = ask_rules_multi(question, T)
     out["highlight"] = collect_highlights(out.pop("results", []), scene)
     return out

@@ -85,15 +85,22 @@ def object_index(P: np.ndarray, lab: np.ndarray, scene: dict) -> np.ndarray:
 
 
 def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarray | None = None,
-                  vs: float | None = None, materials: bool = True) -> dict:
-    """P: points in the scene frame (Z-up, metres). Returns the viewer's voxels.json dict (feet)."""
+                  vs: float | None = None, materials: bool = True, obj: np.ndarray | None = None,
+                  exact: bool = False) -> dict:
+    """P: points in the scene frame (Z-up, metres). Returns the viewer's voxels.json dict (feet).
+
+    obj:   per-point index into scene["objects"] when the caller knows it (a design model's elements);
+           otherwise each point is matched to the object boxes.
+    exact: P are already one centre per occupied voxel, rasterised from triangles (seg3d.bim): no scan
+           noise to de-speckle and no sampling gaps to close."""
     fz = scene["envelope"]["floor_z"]
     vs = vs or choose_voxel(P, lab)
-    oid = object_index(P, lab, scene)
+    oid = np.asarray(obj, np.int32) if obj is not None else object_index(P, lab, scene)
 
     keep = lab != CLS["ceiling"]  # cutaway: no roof
     Pk, lk, ok = P[keep], lab[keep], oid[keep]
-    origin = Pk.min(0)
+    # voxel centres sit half a voxel inside the grid's corner (floor() of an exact integer can land one short)
+    origin = Pk.min(0) - (0.5 * vs if exact else 0.0)
     ijk = np.floor((Pk - origin) / vs).astype(np.int64)
     shape = tuple(int(s) for s in ijk.max(0) + 1)
     cls_grid = np.zeros(shape, np.uint8)
@@ -103,17 +110,20 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
     # class's median hits) when a well-supported voxel of the same class is face-adjacent; closing below
     # fills any hole this leaves.
     flat = np.ravel_multi_index(tuple(ijk.T), shape)
-    u, inv, hits = np.unique(flat, return_inverse=True, return_counts=True)
-    vcls = np.zeros(len(u), np.int64)
-    np.maximum.at(vcls, inv, lk.astype(np.int64))
-    med = np.zeros(int(vcls.max()) + 1)
-    for c in np.unique(vcls):
-        med[c] = np.median(hits[vcls == c])
-    support = np.zeros(shape, np.float32)
-    support.ravel()[u] = hits / np.maximum(med[vcls], 1)
-    strong = ndimage.binary_dilation(support >= 0.6, structure=ndimage.generate_binary_structure(3, 1))
-    weak = (support > 0) & (support < 0.3) & strong & (np.median(hits) >= 4)
-    keep_pt = ~weak.ravel()[flat]
+    if exact:
+        keep_pt = np.ones(len(flat), bool)
+    else:
+        u, inv, hits = np.unique(flat, return_inverse=True, return_counts=True)
+        vcls = np.zeros(len(u), np.int64)
+        np.maximum.at(vcls, inv, lk.astype(np.int64))
+        med = np.zeros(int(vcls.max()) + 1)
+        for c in np.unique(vcls):
+            med[c] = np.median(hits[vcls == c])
+        support = np.zeros(shape, np.float32)
+        support.ravel()[u] = hits / np.maximum(med[vcls], 1)
+        strong = ndimage.binary_dilation(support >= 0.6, structure=ndimage.generate_binary_structure(3, 1))
+        weak = (support > 0) & (support < 0.3) & strong & (np.median(hits) >= 4)
+        keep_pt = ~weak.ravel()[flat]
     ijk, lk, ok = ijk[keep_pt], lk[keep_pt], ok[keep_pt]
     if colors is not None:
         colors = np.asarray(colors)[keep][keep_pt]
@@ -132,7 +142,7 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
         col_grid = np.zeros(shape + (3,), np.float32)
         col_grid.reshape(-1, 3)[u] = mean
 
-    for c in np.unique(cls_grid[cls_grid > 0]):  # close scan gaps per class, inside the class's own box
+    for c in ([] if exact else np.unique(cls_grid[cls_grid > 0])):  # close scan gaps per class, inside its box
         where = np.argwhere(cls_grid == c)
         lo, hi = np.maximum(where.min(0) - 2, 0), np.minimum(where.max(0) + 3, cls_grid.shape)
         box = tuple(slice(a, b) for a, b in zip(lo, hi))
@@ -152,7 +162,8 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
                 s = ndimage.uniform_filter(np.where(m, cb[..., ch], 0), 3)
                 cb[..., ch][new] = s[new] / np.maximum(w[new], 1e-6)
 
-    _fill_planar_gaps(cls_grid, obj_grid, col_grid)
+    if not exact:
+        _fill_planar_gaps(cls_grid, obj_grid, col_grid)
 
     vi = np.argwhere(cls_grid > 0)
     cls = cls_grid[tuple(vi.T)] - 1

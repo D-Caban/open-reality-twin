@@ -162,6 +162,31 @@ The API converts every format to the same thing: `model.glb` (metres, Y up, one 
 (units, bounding box, elements and their properties). Files that do not state a unit (OBJ, STL, unitless DXF) get a
 guess the panel lets you correct. With the API offline, the browser itself reads glTF, OBJ, STL, FBX, Collada and 3MF.
 
+### Segmenting a design model (BIM path)
+
+A model opened on its own goes through the same three steps as a scan: **Voxelize** (in the page), **Segment** and
+**Ask**. Segment does not treat the model as a point cloud: the engine (`seg3d.bim`) reads its elements and keeps what
+the model already knows.
+
+- **Classes from the model.** IFC classes and element names become scene-graph classes (`IfcWall` → wall,
+  `IfcColumn` → column, `IfcPipeSegment` → pipe, racks, forklifts, lights and sprinklers by name). Walls flagged
+  `Pset_WallCommon.IsExternal` form the envelope; the rest are partitions. Doors, windows, spaces and site work are
+  left out (walls keep their openings, which become the scene graph's doors).
+- **Structure as drawn.** The floor is the top of the slab; the clear height runs to the underside of the roof
+  structure (girders, purlins). A portal frame becomes its legs (columns) and its overhead part (structure).
+- **MEP by discipline.** Pipes, ducts, trays and fixtures keep their sizes (DN, W×H in from the name, else the
+  geometry) and form one system per discipline (fire protection, supply / return air, electrical, lighting, plumbing).
+- **Triangles to voxels.** Each element is rasterised on its own, so every voxel belongs to one element and clicking a
+  voxel selects it. The voxel size is chosen for about 1.7 M voxels from two coarse passes; racks are voxelized again
+  at 4 in for beam levels and pallet slots.
+
+The 400 × 250 ft sample distribution centre (`samples/warehouse-dc.ifc`, built by `scripts/make_warehouse_ifc.py`)
+converts in about 12 s and segments in about 20 s into 30 rack rows with slot occupancy, 14 aisles, 18 columns, 25
+openings, the sprinkler, HVAC, electrical and lighting systems, and the clear height to the girders.
+
+API: `POST /jobs/{model}/segment {"method": "bim"}` (any `kind: "model"` job takes this path), then `GET /jobs/{model}/scene`,
+`/voxels.json`, `/knowledge.json` and `POST /jobs/{model}/ask` as for a scan.
+
 API: `POST /jobs/upload {"filename", "bytes", "kind": "model"}` → `PUT /jobs/{id}/chunk` → `POST /jobs/{id}/upload/finish`
 → `POST /jobs/{id}/convert {"unit": null}` (poll `GET /jobs/{id}` until `status` is `converted`) → `GET /jobs/{id}/model.glb`,
 `GET /jobs/{id}/model.json`. `GET /models/formats` lists what the server reads; `GET` / `PUT /jobs/{scan}/models` keeps
@@ -217,7 +242,7 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `ORT_JOB_TTL_HOURS` | `72` | Delete jobs older than this (0 = keep) |
 | `ORT_MAX_RUNNING` | `1` | Concurrent segmentation jobs |
 | `ORT_DATA_DIR` | `api/data` | Job storage |
-| `ANTHROPIC_API_KEY` / `VOXELMIND_MODEL` | — / `claude-sonnet-5-5` | Claude for Q&A (optional) |
+| `ANTHROPIC_API_KEY` / `VOXELMIND_MODEL` | — / `claude-fable-5-2` | Claude for Q&A (optional; when the key fails, for example an account out of credits, answers come from the rules and say why) |
 | `APS_CLIENT_ID` / `APS_CLIENT_SECRET` | — | Autodesk Platform Services: Revit, Navisworks, DWG and other closed formats (optional) |
 | `APS_REGION` / `APS_BUCKET` | `US` / derived | APS data region and the transient bucket models are uploaded to |
 | `HF_TOKEN` | — | Hugging Face token: bigger free quota for photo / text to 3-D (optional) |
@@ -408,6 +433,9 @@ Ideas taken from, with thanks (this project is not affiliated with any of them):
 - Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan, knowledge
   graph); rebuild with `python scripts/make_warehouse_sample.py` (needs seg3d), then the knowledge build above
 - Built-in sample: `web/public/samples/demo-room.ply`
+- Design-model sample: `samples/warehouse-dc.ifc`, a 400 × 250 ft IFC4 distribution centre (dock doors, office and
+  mezzanine, 30 rack rows, sprinklers, HVAC, lighting, lift trucks); rebuild with `python scripts/make_warehouse_ifc.py`
+  (needs ifcopenshell). Revit opens it with *Open > IFC* and saves it as `.rvt`
 - Larger Gaussian smoke: Faber House Graphdeco PLY (local), e.g.  
   `Faber_House_8M/Train_Splat/point_cloud_2.ply` (~2M Gaussians — expect longer segment times / more RAM)
 

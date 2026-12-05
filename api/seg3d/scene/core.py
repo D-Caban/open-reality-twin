@@ -133,7 +133,8 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
             if s["label"] != "wall":
                 continue
             W = P[s["idx"]]
-            on_hull = _hull_band(W[:: max(1, len(W) // 2000), :2], sample2d, 0.8).mean() > 0.8
+            # a design model that says a wall is external is believed (a canopy outside it moves the hull)
+            on_hull = s.get("trusted") or _hull_band(W[:: max(1, len(W) // 2000), :2], sample2d, 0.8).mean() > 0.8
             tall = np.ptp(W[:, 2]) > 0.7 * (cz - fz)
             if on_hull and tall:
                 lab[s["idx"]] = CLS["wall"]
@@ -405,6 +406,7 @@ def build_scene(
     seg_voxel: float = 0.2,
     include_voxels: bool = True,
     detect_mep: bool = True,
+    labelled: bool = False,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Build the scene graph. Returns (scene, per-point class labels).
 
@@ -414,6 +416,8 @@ def build_scene(
     structure: [{"label": "floor"|"wall"|"ceiling", "idx": int array, "id": str}, ...]
     parts:     (per-point part index or -1, [{"id": str, "label": str}, ...]) — seg3d objects,
                used as class hints and so viewers can highlight their own selectables.
+    labelled:  the parts are a design model's elements (seg3d.bim): each part is one object and its label
+               is its class (no clustering, no guessing); floor / ceiling structure is taken as given.
     """
     global _rng
     _rng = np.random.default_rng(0)  # deterministic: the same scan always gives the same scene graph
@@ -432,25 +436,60 @@ def build_scene(
     P = up.to_zup(pts)
 
     lab, fz, cz, walls = envelope(P, structure)
-    room_h = cz - fz
     part_idx, part_meta = parts if parts is not None else (None, [])
+    if labelled and structure:
+        # a design model says where its floor and roof are: take them as given. The floor is the top of the
+        # slab; the ceiling is the underside of the roof structure (eaves of a pitched roof, not its ridge).
+        fl = [s["idx"] for s in structure if s["label"] == "floor" and len(s["idx"])]
+        ce = [s["idx"] for s in structure if s["label"] == "ceiling" and len(s["idx"])]
+        for ix in fl:
+            lab[ix] = CLS["floor"]
+        for ix in ce:
+            lab[ix] = CLS["ceiling"]
+        if fl:
+            fz = float(np.percentile(P[np.concatenate(fl), 2], 90))
+        if ce:
+            cz = float(np.percentile(P[np.concatenate(ce), 2], 1))  # underside of the lowest roof structure
+    room_h = cz - fz
 
     pack = "warehouse" if room_h > 4.5 else "indoor"
-    comps = _split_partitions(P, voxel_instances(P, lab == 0, vs=seg_voxel), room_h, seg_voxel)
+    if labelled and part_idx is not None:
+        # one object per element (exterior walls already went to the envelope; other walls stay partitions)
+        comps = []
+        free = lab == 0
+        for k, pm in enumerate(part_meta):
+            idx = np.where((part_idx == k) & free)[0]
+            if len(idx) < 8:
+                continue
+            nvox = len(np.unique(np.floor(P[idx] / seg_voxel).astype(np.int64), axis=0))
+            comps.append({"pidx": idx, "nvox": int(nvox), "label": pm.get("label"), "dense": pm.get("dense"), "part": pm.get("id"),
+                          "bim": {k: pm[k] for k in ("name", "element", "category") if pm.get(k)}})
+    else:
+        comps = _split_partitions(P, voxel_instances(P, lab == 0, vs=seg_voxel), room_h, seg_voxel)
     # MEP: hung from the structure (or risers feeding it) -> its own segmentation, not floor objects
     assigned = np.zeros(len(P), bool)
     mep_parts = []
+    mep_comps = []
     keep = []
     for comp in comps:
         assigned[comp["pidx"]] = True
-        if detect_mep and mep_mod.is_candidate(P[comp["pidx"]], fz, room_h):
+        if detect_mep and (comp.get("label") in mep_mod.MEP_CLASSES if labelled else mep_mod.is_candidate(P[comp["pidx"]], fz, room_h)):
             mep_parts.append(comp["pidx"])
+            mep_comps.append(comp)
         else:
             keep.append(comp)
     comps = keep
     mep_info: dict[str, Any] = {}
     mep_objs, systems = [], []
-    if detect_mep and room_h >= 2.6:
+    if detect_mep and labelled:
+        # a design model's MEP: its own elements, classes and sizes (no re-segmentation from points)
+        from ..bim import mep_from_parts
+
+        mep_objs, systems = mep_from_parts(P, mep_comps, fz)
+        for el in mep_objs:
+            lab[el["_pidx"]] = CLS[el["class"]]
+        mep_info = {"source": "design model", "elements": len(mep_objs)}
+    elif detect_mep and room_h >= 2.6:
         loose = np.where((lab == 0) & ~assigned & (P[:, 2] > fz + mep_mod.SUSPENDED_Z))[0]  # too sparse for an instance
         mep_idx = np.concatenate(mep_parts + [loose]) if mep_parts else loose
         if len(mep_idx) >= 30:
@@ -490,7 +529,13 @@ def build_scene(
                 ids, cnt = np.unique(pi, return_counts=True)
                 hint = part_meta[int(ids[np.argmax(cnt)])].get("label")
                 members = [part_meta[int(k)]["id"] for k, c in zip(ids, cnt) if c >= max(20, 0.05 * len(Q)) or c == cnt.max()]
-        cls, conf = classify(f, room_h, fz, hint, pack)
+        if labelled and comp.get("label"):
+            # the model's own class; classes the scene graph has no slot for are generic objects
+            cls = comp["label"] if comp["label"] in CLS and comp["label"] not in ("floor", "wall", "ceiling", "unclassified") else "object"
+            conf = 0.97
+            hint = comp["label"]
+        else:
+            cls, conf = classify(f, room_h, fz, hint, pack)
         objs.append({"class": cls, "confidence": conf, "points": int(len(Q)), "voxels": comp["nvox"],
                      "bbox_min": [round(float(x), 2) for x in f["min"]],
                      "bbox_max": [round(float(x), 2) for x in f["max"]],
@@ -498,15 +543,22 @@ def build_scene(
                               "height": round(f["height"], 2)},
                      "centroid": [round(float(x), 2) for x in Q.mean(0)],
                      "parts": members, "_pidx": comp["pidx"], "_f": f})
+        if comp.get("bim"):
+            objs[-1]["name"] = comp["bim"].get("name")  # the model's own name ("Pallet racking row 3")
+            objs[-1]["bim"] = comp["bim"]
+        if comp.get("dense") is not None:
+            objs[-1]["_dense"] = comp["dense"]  # the element voxelized from its triangles (rack levels and slots)
         lab[comp["pidx"]] = CLS[cls]
 
     for o in objs:
         if o["class"] == "rack":
-            info, rl = rack_analysis(P[o["_pidx"]], o["_f"], fz)
+            dense = o.pop("_dense", None)
+            info, rl = rack_analysis(dense if dense is not None and len(dense) else P[o["_pidx"]], o["_f"], fz)
             if info and info["beam_heights"]:
                 o["rack"] = info
-                lab[o["_pidx"]] = rl
-            else:  # long and tall but no beam levels: not a pallet rack
+                if dense is None:
+                    lab[o["_pidx"]] = rl
+            elif not labelled:  # long and tall but no beam levels: not a pallet rack
                 o["class"], o["confidence"] = "object", 0.4
                 lab[o["_pidx"]] = CLS["object"]
     objs.sort(key=lambda o: (o["class"], round(o["centroid"][1]), o["centroid"][0]))
@@ -515,23 +567,29 @@ def build_scene(
         counters[o["class"]] = counters.get(o["class"], 0) + 1
         o["id"] = f'{PREFIX[o["class"]]}{counters[o["class"]]}'
 
-    racks = sorted([o for o in objs if o["class"] == "rack"], key=lambda o: o["centroid"][1])
+    racks = [o for o in objs if o["class"] == "rack"]
+    # rows can run either way: aisles lie between neighbouring rows, along the rows' long axis
+    along = 0 if sum(o["bbox_max"][0] - o["bbox_min"][0] >= o["bbox_max"][1] - o["bbox_min"][1] for o in racks) * 2 >= len(racks) else 1
+    across = 1 - along
+    racks.sort(key=lambda o: (o["centroid"][across], o["centroid"][along]))
     aisles = []
     for a, b in zip(racks, racks[1:]):
-        x0 = max(a["bbox_min"][0], b["bbox_min"][0]); x1 = min(a["bbox_max"][0], b["bbox_max"][0])
-        y0, y1 = a["bbox_max"][1], b["bbox_min"][1]
-        if x1 - x0 < 1 or y1 - y0 < 0.5:
+        s0 = max(a["bbox_min"][along], b["bbox_min"][along]); s1 = min(a["bbox_max"][along], b["bbox_max"][along])
+        t0, t1 = a["bbox_max"][across], b["bbox_min"][across]
+        if s1 - s0 < 1 or t1 - t0 < 0.5:
             continue
-        obst = [o for o in objs if o["class"] != "rack" and o["bbox_max"][1] > y0 and o["bbox_min"][1] < y1
-                and o["bbox_max"][0] > x0 and o["bbox_min"][0] < x1
+        lo = [0.0, 0.0]; hi = [0.0, 0.0]
+        lo[along], hi[along], lo[across], hi[across] = s0, s1, t0, t1
+        obst = [o for o in objs if o["class"] != "rack" and o["bbox_max"][across] > t0 and o["bbox_min"][across] < t1
+                and o["bbox_max"][along] > s0 and o["bbox_min"][along] < s1
                 and o["bbox_min"][2] < fz + BODY_BAND[1]]  # overhead items do not narrow the aisle floor
-        eff = y1 - y0
+        eff = t1 - t0
         for o in obst:
-            eff = min(eff, max(o["bbox_min"][1] - y0, y1 - o["bbox_max"][1]))
-        aisles.append({"id": f"A{len(aisles) + 1}", "between": [a["id"], b["id"]], "width": round(y1 - y0, 2),
-                       "length": round(x1 - x0, 2), "x_range": [round(x0, 2), round(x1, 2)],
-                       "y_range": [round(y0, 2), round(y1, 2)], "obstructions": [o["id"] for o in obst],
-                       "effective_width": round(eff, 2)})
+            eff = min(eff, max(o["bbox_min"][across] - t0, t1 - o["bbox_max"][across]))
+        aisles.append({"id": f"A{len(aisles) + 1}", "between": [a["id"], b["id"]], "width": round(t1 - t0, 2),
+                       "length": round(s1 - s0, 2), "x_range": [round(lo[0], 2), round(hi[0], 2)],
+                       "y_range": [round(lo[1], 2), round(hi[1], 2)], "obstructions": [o["id"] for o in obst],
+                       "effective_width": round(eff, 2), "runs": "xy"[along]})
 
     objs.extend(mep_objs)  # after racks / aisles: MEP has its own ids (M1..) and never blocks floor routes from above
 
@@ -633,7 +691,7 @@ def build_scene(
     if include_voxels:
         scene["voxels"] = _voxel_payload(P, lab, objs, (gx0, gy0, fz))
     for o in objs:
-        o.pop("_pidx"); o.pop("_f")
+        o.pop("_pidx"); o.pop("_f"); o.pop("_dense", None)
         scene["counts"][o["class"]] = scene["counts"].get(o["class"], 0) + 1
     build_spaces_and_relations(scene, ~occ2.T)
     return scene, lab
