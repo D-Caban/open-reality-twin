@@ -586,7 +586,7 @@ def health() -> dict[str, Any]:
     models["autodesk"] = aps.enabled()
     out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
            "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models,
-           "splat_transform": out_splats}
+           "splat_transform": out_splats, "storage": store.status()}
     if problems:
         out["problems"] = problems
     return out
@@ -662,8 +662,8 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     job = DATA_ROOT / job_id
     job.mkdir(parents=True, exist_ok=True)
-    if not store.enabled():
-        (job / "upload.part").write_bytes(b"")
+    # also with the shared store: if it stops working mid-upload, this instance takes the pieces itself
+    (job / "upload.part").write_bytes(b"")
     return _write_meta(job, job_id=job_id, filename=Path(req.filename).name, bytes=req.bytes, source=f"source{ext}",
                        received=0, status="uploading", kind=req.kind, created_at=time.time())
 
@@ -678,8 +678,11 @@ async def upload_chunk(job_id: str, offset: int, request: Request) -> dict[str, 
     if store.enabled():  # each piece is its own object: the pieces may reach different instances
         if offset < 0 or offset + len(data) > meta["bytes"] or not data:
             raise HTTPException(400, "Piece outside the announced size")
-        store.put_bytes(job_id, f"chunks/{offset:015d}", data)
-        return {"job_id": job_id, "received": offset + len(data)}
+        try:
+            store.put_bytes(job_id, f"chunks/{offset:015d}", data)
+            return {"job_id": job_id, "received": offset + len(data)}
+        except store.Unavailable:
+            pass  # the shared store is off (suspended): this instance keeps the upload on its own disk
     part = job / "upload.part"
     if not part.exists():
         raise HTTPException(409, "This job is not receiving an upload")
