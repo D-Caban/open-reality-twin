@@ -80,6 +80,25 @@ def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def imperial(text: str) -> str:
+    """Add US units to metric values: "96 mm" -> "96 mm (3.78 in)", "55 °C" -> "55 °C (131 °F)"."""
+    m = re.fullmatch(r"(-?[\d .,]+?)\s*(mm|m|°C|kg)", text.strip())
+    if not m:
+        return text
+    try:
+        v = float(m.group(1).replace(" ", "").replace(",", "."))
+    except ValueError:
+        return text
+    u = m.group(2)
+    if u == "mm":
+        return f"{text} ({v / 25.4:.2f} in)"
+    if u == "m":
+        return f"{text} ({v * 3.28084:,.0f} ft)"
+    if u == "kg":
+        return f"{text} ({v * 2.20462:.1f} lb)"
+    return f"{text} ({v * 9 / 5 + 32:.0f} °F)"
+
+
 ARTICLE = re.compile(r"^[A-Z0-9][A-Z0-9 .:/_-]{3,60}$", re.I)
 
 
@@ -95,9 +114,18 @@ def datasheet(article: str) -> dict[str, Any]:
             val = p.get("value")
             if isinstance(val, list):
                 val = ", ".join(str(v) for v in val)
-            unit = p.get("unit") or ""
-            rows.append([str(sec.get("name", "")), str(p.get("name", "")), f"{val} {unit}".strip()])
+            unit = str(p.get("unit") or "")
+            text = str(val).strip()
+            if unit and not text.endswith(unit):  # values often carry their unit already ("45 Hz")
+                text = f"{text} {unit}"
+            name = str(p.get("name", ""))
+            if name.lower() in ("minimum", "maximum", "initial value", "full-scale value"):
+                name = f"{sec.get('name', '')}: {name}"  # bare names read better with their section
+            rows.append([str(sec.get("name", "")), name, imperial(text)])
     title = s.get("description") or s.get("title") or ""
+    if not title and res.get("text"):
+        lines = [l.strip() for l in res["text"].splitlines() if l.strip()]
+        title = next((l for l in lines[1:4] if not l.startswith(("#", "---"))), "")
     if not rows and res.get("text"):  # markdown fallback: "name: value" lines
         for line in res["text"].splitlines():
             m = re.match(r"^\s*[-*]?\s*\**([^:*|]{2,80})\**\s*[:|]\s*(.+?)\s*\|?$", line)
