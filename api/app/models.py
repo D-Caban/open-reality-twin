@@ -101,8 +101,15 @@ def formats() -> dict[str, Any]:
         "autodesk_enabled": aps.enabled(),
         "names": {**NATIVE, **{k: v[0] for k, v in AUTODESK.items()}},
         "units": sorted(UNITS, key=UNITS.get),
-        "generate_enabled": __import__("app.fal", fromlist=["enabled"]).enabled(),
+        "generate_enabled": _gen_provider() is not None,
+        "generate_provider": _gen_provider(),
     }
+
+
+def _gen_provider() -> str | None:
+    from . import fal, hfspaces
+
+    return "fal" if fal.enabled() else "huggingface" if hfspaces.enabled() else None
 
 
 def accepted(ext: str) -> bool:

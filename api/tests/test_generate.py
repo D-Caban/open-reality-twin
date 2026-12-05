@@ -76,5 +76,51 @@ def test_without_a_key(monkeypatch):
     from app.main import app
 
     monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.setenv("ORT_HF_SPACES", "0")
     r = TestClient(app).post("/models/generate", json={"prompt": "x"})
     assert r.status_code == 503 and "FAL_KEY" in r.json()["detail"]
+
+
+def test_free_hugging_face_route(monkeypatch, tmp_path):
+    """Without FAL_KEY: text -> FLUX Space picture -> TRELLIS Space GLB (gradio_client mocked)."""
+    pytest.importorskip("gradio_client")
+    from app import hfspaces
+    from app.main import _generator
+
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.delenv("ORT_HF_SPACES", raising=False)
+    assert _generator() is hfspaces
+    glb = tmp_path / "t.glb"
+    trimesh.Scene([trimesh.creation.box((1.0, 2.0, 1.0))]).export(glb)
+    png = tmp_path / "p.webp"
+    png.write_bytes(b"img")
+    calls = []
+
+    class FakeClient:
+        def __init__(self, space):
+            self.space = space
+
+        def predict(self, *args, api_name=None, **kw):
+            calls.append((self.space, api_name, kw))
+            if api_name == "/infer":
+                return (str(png), 1)
+            if api_name == "/preprocess_image":
+                return str(png)
+            if api_name == "/generate_and_extract_glb":
+                return ("video.mp4", str(glb), str(glb))
+            return None
+
+    monkeypatch.setattr(hfspaces, "_client", FakeClient)
+    out = tmp_path / "out"
+    out.mkdir()
+    info = hfspaces.generate(out, lambda s: None, prompt="a pallet", height_m=0.3048)
+    assert [c[1] for c in calls] == ["/infer", "/start_session", "/preprocess_image", "/generate_and_extract_glb"]
+    assert calls[0][0] == hfspaces.TEXT_IMAGE_SPACE and calls[-1][0] == hfspaces.IMAGE_3D_SPACES[0]
+    assert abs(info["bbox_m"][1][1] - 0.3048) < 1e-3 and "free" in info["format"]
+
+
+def test_quota_errors_are_explained():
+    from app.hfspaces import _friendly
+
+    msg = str(_friendly(Exception("You have exceeded your GPU quota (60s left)"), "microsoft/TRELLIS"))
+    assert "quota" in msg and "HF_TOKEN" in msg

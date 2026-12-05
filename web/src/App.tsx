@@ -1735,9 +1735,13 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                 </div>
                 <button type="button" className="small" disabled={!!modelBusy || (!genPhoto && !genPrompt.trim()) || modelFmts?.generate_enabled === false}
                   onClick={() => void generate()}>Generate</button>
-                {modelFmts?.generate_enabled === false ? (
-                  <p className="muted-note small-print">Needs a fal API key on the server: add FAL_KEY to the Vercel project (fal.ai/dashboard/keys). Generations are billed to that fal account.</p>
-                ) : <p className="muted-note small-print">Hunyuan 3D on fal: a textured model, stood on the floor at the height you give.</p>}
+                <p className="muted-note small-print">
+                  {modelFmts?.generate_enabled === false
+                    ? 'Generation is not available on this server.'
+                    : modelFmts?.generate_provider === 'fal'
+                      ? 'Hunyuan 3D on fal (paid, fast): a textured model, stood on the floor at the height you give.'
+                      : 'Free: TRELLIS (Microsoft) on Hugging Face (shared GPU, a daily quota, may queue). A text prompt is drawn as a picture first. Stood on the floor at the height you give.'}
+                </p>
               </details>
               {modelBusy ? (
                 <div className="progress-block" aria-live="polite">
