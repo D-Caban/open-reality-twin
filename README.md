@@ -1,5 +1,34 @@
 # Open Reality Twin
 
+**Ask any 3D model, point cloud or digital twin.** Open-source spatial AI for 3D geometry: triangles and points are
+turned into voxels (fast to draw, and a regular grid the spatial tools reason over), segmented into an
+**OpenUSD scene graph**, and answered about in plain language: what fits, what is in the way, how much clearance,
+how to get there.
+
+## Interface
+
+One screen, built around the question bar:
+
+- **Stage** (left): the scene as an OpenUSD prim tree, `/World` → scan, splats, `VoxelGrid` → Architecture,
+  Storage, Equipment, MEP systems (by system) → prims; eye toggles on each layer; filter by id, class or system;
+  label review. Exports the stage as **OpenUSD (.usda)** in the browser, SimReady style: one `Cube` prim per object
+  with `SemanticsLabelsAPI` class labels, a collider, a bound physics material, and a rigid body with an estimated
+  mass on movable things (`web/src/lib/usd.ts`); also MuJoCo and label files.
+- **Properties** (right): the selected prim in a SimReady view: prim path, Transform, Semantics (fix or confirm the
+  class), Physics (material, body, mass, friction, collider), MEP, condition; with nothing selected, the stage
+  itself: units and up axis, **voxelization** figures (voxels, voxel size, grid, the triangles actually drawn after
+  greedy meshing against a cube per voxel, build time, spatial index), envelope, engine status and exports.
+- **Question bar** (bottom centre): ask anything, or type an id or class to find prims; with a prim selected it
+  suggests questions about it. Answers number the objects they name in the model and show their reasoning steps
+  (the spatial tools called).
+- **Tools** on the rail: add data, clash tests, what fits, points (X, Y, Z), knowledge graph, live twin, saved
+  views, render (greedy-meshed or ray-marched voxels, colour by material, semantic class or MEP system, sections).
+- **Triangles to voxels**: any design model (IFC, Revit, glTF, OBJ…) can be voxelized in the page at 96, 192 or 320
+  voxels along its longest side (`DesignModel.voxelize`), and drawn as voxels or triangles. A mesh opened on its own
+  can be handed to the spatial engine, which builds its scene graph so it can be asked about.
+
+The original MVP description follows.
+
 Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navigating them in the browser, running **object segmentation** into selectable assets, highlighting objects, exporting per-object PLY, and **asking questions about the scan** (VoxelMind).
 
 **Inspired by** publicly documented Prevu3D RealityPlatform / RealityTwin capabilities (viewer, RealityAssets-style objects, splat + point-cloud roles).  
@@ -11,8 +40,7 @@ Open-source **web app** for uploading point clouds and Gaussian splat PLYs, navi
 - **Navisworks-style navigation** (behaviour, not Autodesk's artwork): a vertical toolbar with Select, Orbit, Free Orbit, Pan, Zoom, Zoom Window, Fit to View, Walk, Fly, Look Around and Look At, each with a tooltip, keyboard shortcut and active state; a ViewCube (6 faces, 12 edges, 8 corners, animated, Home); a walk / fly HUD with **Exit to Orbit**. See [Navigation](#navigation).
 - **Voxel model** (VoxelMind): exposed faces only, per-corner ambient occlusion, thin voxel edges, sun shadows, sky and filmic tone mapping; colour by materials / scan colour, class or **MEP system**; section by height. The point cloud draws as round, shaded points with level of detail while the camera moves.
 - **Sample warehouse** built in (seg3d's synthetic scan: racks, columns, dock doors and 8 MEP systems) — `?sample=warehouse`
-- **Workspace:** the model fills the screen; panels (scan & files, display, MEP systems, objects, selection) are
-  translucent keys on the left that open as pop-ups, so nothing covers the model until you ask for it
+- **Workspace:** see [Interface](#interface) above
 - **Prompt bar** (bottom centre): type to search the model instantly (ids like R2 or M14, classes, MEP systems, sizes;
   ↑↓ + Enter flies to a result), or ask a question in plain language. Answers come from the seg3d API when it runs;
   otherwise from Claude in the page (the artifact runtime's `sample` capability) calling the VoxelMind geometry tools

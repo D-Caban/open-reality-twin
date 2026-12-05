@@ -4,7 +4,8 @@
  * (Siemens datasheets from the Siemens MCP Server). Owns its clock, so the rest of the app does not re-render every
  * second; it reports status changes (for colouring the 3-D model) through `onStatus`.
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import { createPortal } from 'react-dom'
 import { siemensDatasheet, type SiemensDatasheet } from '../lib/api'
 import type { OpsStats } from '../viewer/OpsSim'
 import {
@@ -24,6 +25,8 @@ type Props = {
   onSelect: (id: string | null) => void
   /** the twin's clock, for animations: time, wall-clock reference and rate (0 paused, 1 live, 60 / 600 replay) */
   onClock?: (t: number, rate: number) => void
+  /** where the drawer goes (the workspace's left dock); floating over the model without one */
+  drawerHost?: HTMLElement | null
   /** warehouse operations simulation */
   ops?: {
     stats: (t: number) => OpsStats
@@ -88,7 +91,7 @@ function Datasheet({ article }: { article: string }) {
   )
 }
 
-export default function TwinView({ assets, open, onClose, onExit, onFocus, onStatus, selected, onSelect, onClock, ops }: Props) {
+export default function TwinView({ assets, open, onClose, onExit, onFocus, onStatus, selected, onSelect, onClock, ops, drawerHost }: Props) {
   const [live, setLive] = useState(true)
   const [t, setT] = useState(() => Date.now())
   const [playing, setPlaying] = useState(false)
@@ -130,6 +133,7 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
     return [...m.entries()]
   }, [assets, states, filter])
 
+  const wrap = (el: ReactElement) => (drawerHost ? createPortal(el, drawerHost) : el)
   const timeLabel = new Date(t).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
   const kpi = (label: string, value: string, status?: Status) => (
     <div className={`twin-kpi${status && status !== 'ok' ? ` ${status}` : ''}`}><span>{label}</span><b>{value}</b></div>
@@ -170,12 +174,14 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
         <button type="button" className={`chip${live ? ' on' : ''}`} onClick={() => { setLive(true); setPlaying(false); setT(Date.now()) }}>Live</button>
       </div>
 
-      {open ? (
-        <section className="glass pop pop-twin twin-drawer" aria-label="Live twin">
-          <header className="pop-head">
-            <strong>Live twin</strong>
-            <button type="button" className="pop-close" aria-label="Close" onClick={onClose}>×</button>
-          </header>
+      {open ? wrap(
+        <section className={drawerHost ? 'twin-drawer docked' : 'glass pop pop-twin twin-drawer'} aria-label="Live twin">
+          {drawerHost ? null : (
+            <header className="pop-head">
+              <strong>Live twin</strong>
+              <button type="button" className="pop-close" aria-label="Close" onClick={onClose}>×</button>
+            </header>
+          )}
           {sel ? (
             <div className="twin-detail">
               <button type="button" className="secondary small" onClick={() => onSelect(null)}>← All equipment</button>
@@ -270,7 +276,7 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
               </p>
             </>
           )}
-        </section>
+        </section>,
       ) : null}
     </>
   )

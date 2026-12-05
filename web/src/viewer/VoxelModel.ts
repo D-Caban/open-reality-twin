@@ -20,10 +20,11 @@ export type VoxelPayload = {
   origin_ft: number[]
   dims: number[]
   n: number
-  ijk: string
-  rgb: string
-  cls: string
-  obj: string
+  /** base64 from the API, or the bytes themselves (voxelized in the page) */
+  ijk: string | Uint8Array
+  rgb: string | Uint8Array
+  cls: string | Uint8Array
+  obj: string | Uint8Array
   classes: Record<string, number>
   colour_source?: string
   /** scene frame -> original scan frame (API jobs); absent = the scan was already Z-up with floor at 0 */
@@ -63,7 +64,8 @@ export const CLASS_COLOURS: Record<string, string> = {
   conduit: '#f08a24', cable_tray: '#e0a030', light: '#f2e6a0', equipment: '#7b4fb8', mep: '#7b4fb8',
 }
 
-const b64 = (s: string) => {
+const b64 = (s: string | Uint8Array) => {
+  if (typeof s !== 'string') return s
   const bin = atob(s)
   const out = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
