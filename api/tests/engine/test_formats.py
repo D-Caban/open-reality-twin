@@ -272,7 +272,7 @@ def test_splat_and_spz(tmp_path):
 
 
 def test_unsupported_and_thin(tmp_path):
-    for ext in (".rcp", ".rcs", ".fbx")  # .ksplat / .sog are read now (tests/test_splats.py):
+    for ext in (".rcp", ".rcs", ".fbx"):  # .ksplat / .sog are read now (tests/test_splats.py)
         f = tmp_path / ("x" + ext)
         f.write_bytes(b"x")
         with pytest.raises(FormatError, match="Export|export"):
