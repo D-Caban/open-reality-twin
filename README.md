@@ -58,6 +58,21 @@ with [Spark](https://sparkjs.dev) (three.js, MIT), in the same scene as the voxe
   PlayCanvas splat-transform, about a tenth of a 3DGS `.ply`.
 - *Sample splats* (Scan & files) opens a small synthetic splat room.
 
+## Scan vs model, and generated models
+
+On each appended model's card (Models panel):
+
+- **Fit to scan (ICP)**: scan-to-BIM registration in the browser. A heading search every 15°, then trimmed
+  iterative-closest-point against the model's surfaces (three-mesh-bvh), kept level (turn about the vertical and
+  move). Reports the RMS fit in inches and the share of scan samples that land on the model. Symmetric buildings can
+  fit equally well turned 180°; check the heading.
+- **Deviation**: as-built vs design. Every scan point (or splat centre) is coloured by its distance to the nearest
+  model surface: ≤ ¼″, ¼–½″, ½–1″, 1–2″, > 2″, and grey for things the model does not have (beyond 1 ft).
+- **Generate a 3-D model** (photo or text): fal's Hunyuan 3D turns a photo or a prompt into a textured model, stood
+  on the floor at the height you give (feet). Needs `FAL_KEY` on the API (billed to that fal account); endpoints can
+  be changed with `ORT_FAL_IMAGE_3D` / `ORT_FAL_TEXT_3D`. API: `POST /models/generate {prompt | image, quality,
+  height_ft}`.
+
 ## Appending design models (BIM / CAD)
 
 **Models (BIM / CAD)** on the left rail appends design models to the open scan (or opens them on their own): drop the
@@ -138,6 +153,7 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `ANTHROPIC_API_KEY` / `VOXELMIND_MODEL` | — / `claude-sonnet-5-5` | Claude for Q&A (optional) |
 | `APS_CLIENT_ID` / `APS_CLIENT_SECRET` | — | Autodesk Platform Services: Revit, Navisworks, DWG and other closed formats (optional) |
 | `APS_REGION` / `APS_BUCKET` | `US` / derived | APS data region and the transient bucket models are uploaded to |
+| `FAL_KEY` | — | fal API key: photo / text to 3-D models (optional) |
 
 ### Deploy (Vercel)
 

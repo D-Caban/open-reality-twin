@@ -255,7 +255,7 @@ export const MODEL_ACCEPT = [
 /** extensions that are only ever models (a drop of one of these appends it to the open scan) */
 export const MODEL_ONLY = MODEL_ACCEPT.split(',').filter((e) => !['.obj', '.stl', '.glb', '.gltf', '.ply'].includes(e))
 
-export type ModelFormats = { native: string[]; autodesk: string[]; autodesk_enabled: boolean; names: Record<string, string>; units: string[] }
+export type ModelFormats = { native: string[]; autodesk: string[]; autodesk_enabled: boolean; names: Record<string, string>; units: string[]; generate_enabled?: boolean }
 
 export async function modelFormats(): Promise<ModelFormats> {
   return okJson(await fetch(`${API_BASE}/models/formats`, { signal: AbortSignal.timeout(8000) }))
@@ -313,4 +313,41 @@ export async function putAttached(jobId: string, models: AttachedModel[]): Promi
   await fetch(`${API_BASE}/jobs/${jobId}/models`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ models }),
   })
+}
+
+/** a text prompt or a photo becomes a textured 3-D model (fal on the API); returns the model's job id */
+export async function generateModel(
+  body: { prompt?: string; image?: string; quality: 'fast' | 'detail'; height_ft?: number; name?: string },
+  onStage?: (stage: string) => void,
+): Promise<string> {
+  const jobId = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('')
+  let failed: string | null = null
+  // ?wait=true keeps the instance doing the work alive; progress comes from polling the job
+  void fetch(`${API_BASE}/models/generate?wait=true`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, job_id: jobId }),
+  }).then(async (res) => {
+    if (!res.ok && res.status < 500) { const t = await res.text(); try { failed = JSON.parse(t).detail ?? t } catch { failed = t } }
+  }).catch(() => { /* the poll decides */ })
+  for (let i = 0; ; i++) {
+    await new Promise((r) => setTimeout(r, i < 3 ? 1000 : 2500))
+    if (failed) throw new Error(failed)
+    const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
+    if (poll.status === 404 && i < 20) continue // the job is being created
+    if (!poll.ok) throw new Error(await poll.text())
+    const meta: { status: string; stage?: string | null; error?: string | null } = await poll.json()
+    if (meta.status === 'failed') throw new Error(meta.error ?? 'Generation failed')
+    if (meta.status === 'converted') return jobId
+    onStage?.(meta.stage ? `${meta.stage.charAt(0).toUpperCase()}${meta.stage.slice(1)}…` : 'Generating…')
+  }
+}
+
+/** a photo as a JPEG data URL, longest side at most `max` px (fits the API's request limit) */
+export async function photoDataUrl(file: File, max = 1280): Promise<string> {
+  const bmp = await createImageBitmap(file)
+  const k = Math.min(1, max / Math.max(bmp.width, bmp.height))
+  const c = document.createElement('canvas')
+  c.width = Math.round(bmp.width * k)
+  c.height = Math.round(bmp.height * k)
+  c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height)
+  return c.toDataURL('image/jpeg', 0.9)
 }
