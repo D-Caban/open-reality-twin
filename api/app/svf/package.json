@@ -1,8 +1,9 @@
 {
   "name": "ort-svf",
   "private": true,
-  "description": "Autodesk SVF (from APS Model Derivative) -> glTF + property data for app.aps",
+  "description": "Node tools for the API: svf-utils (Autodesk SVF -> glTF, app.aps) and splat-transform (Gaussian splat formats, app.splats)",
   "dependencies": {
-    "svf-utils": "8.0.0"
+    "svf-utils": "8.0.0",
+    "@playcanvas/splat-transform": "3.13.1"
   }
 }

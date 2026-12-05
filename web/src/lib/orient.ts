@@ -125,11 +125,12 @@ function buildRemap(sourceUp: Axis, flipped: boolean): OrientRemap {
       flipped,
     }
   }
+  // (x,y,z) → (y, -x, z): a rotation (det +1), never a mirror, so Gaussian splats keep their handedness
   return {
     map: [
       { src: 1, sign: 1 },
       { src: 0, sign: -1 },
-      { src: 2, sign: -1 },
+      { src: 2, sign: 1 },
     ],
     sourceUp,
     flipped,

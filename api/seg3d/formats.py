@@ -5,12 +5,12 @@
 Point clouds   .e57  .las  .laz*  .ply  .pcd  .xyz  .pts  .txt  .csv
 Meshes         .obj  .stl  .glb  .gltf  .ply (with faces)   -> area-weighted surface samples
 Gaussian splat .ply (3DGS training output)  .splat  .spz     -> splat centres, colour from SH DC,
-                                                                low-opacity floaters dropped
+               .ksplat  .sog  .lcc (with splat-transform)       low-opacity floaters dropped
 * .laz needs `pip install "laspy[lazrs]"` (LAZ is arithmetic-coded; no pure-numpy decoder here).
   When installed, pye57 / laspy are used in preference to the built-in readers.
 
 Not readable, with the fix in the error message: Autodesk ReCap .rcp/.rcs (export E57 from
-ReCap), .fbx (export GLB/OBJ), .ksplat/.sog (export PLY from SuperSplat).
+ReCap), .fbx (export GLB/OBJ).
 """
 
 from __future__ import annotations
@@ -29,15 +29,15 @@ SH_C0 = 0.28209479177387814
 
 POINT_EXT = {".e57", ".las", ".laz", ".ply", ".pcd", ".xyz", ".pts", ".txt", ".csv"}
 MESH_EXT = {".obj", ".stl", ".glb", ".gltf"}
-SPLAT_EXT = {".splat", ".spz"}
+SPLAT_EXT = {".splat", ".spz", ".ksplat", ".sog", ".lcc"}
 SUPPORTED = sorted(POINT_EXT | MESH_EXT | SPLAT_EXT)
 UNSUPPORTED = {
     ".rcp": "Autodesk ReCap projects are a closed format. In ReCap: Export > E57 (or PTS), then upload that.",
     ".rcs": "Autodesk ReCap scans are a closed format. In ReCap: Export > E57 (or PTS), then upload that.",
     ".fbx": "FBX is a closed format. Export GLB or OBJ from your 3D tool, then upload that.",
-    ".ksplat": "Export the splat as .ply (SuperSplat: File > Export > PLY), then upload that.",
-    ".sog": "Export the splat as .ply (SuperSplat: File > Export > PLY), then upload that.",
 }
+# read through PlayCanvas splat-transform (Node) when it is installed
+SPLAT_TOOL_EXT = {".ksplat", ".sog", ".lcc"}
 
 
 class FormatError(ValueError):
@@ -73,7 +73,8 @@ def load_any(path: str | Path, max_points: int | None = 3_000_000, mesh_points: 
                ".pcd": read_pcd, ".xyz": read_text, ".pts": read_text, ".txt": read_text, ".csv": read_text,
                ".obj": lambda p: read_obj(p, mesh_points), ".stl": lambda p: read_stl(p, mesh_points),
                ".glb": lambda p: read_gltf(p, mesh_points), ".gltf": lambda p: read_gltf(p, mesh_points),
-               ".splat": read_splat, ".spz": read_spz}
+               ".splat": read_splat, ".spz": read_spz, ".ksplat": read_via_splat_transform,
+               ".sog": read_via_splat_transform, ".lcc": read_via_splat_transform}
     if ext not in readers:
         raise FormatError(f"Unknown format {ext}. Supported: {' '.join(SUPPORTED)}")
     c = readers[ext](path)
@@ -819,14 +820,64 @@ def read_splat(path: Path) -> Cloud:
     return _splat_cloud(a["p"], a["c"][:, :3] / 255.0, a["c"][:, 3] / 255.0, "splat")
 
 
+def splat_transform_cmd() -> list[str] | None:
+    """The PlayCanvas splat-transform CLI (Gaussian splat converter): ORT_SPLAT_TRANSFORM, the API's bundled Node
+    tools (api/app/svf/node_modules), or `splat-transform` on PATH."""
+    import os
+    import shutil
+
+    env = os.environ.get("ORT_SPLAT_TRANSFORM")
+    node = shutil.which("node")
+    if env:
+        return [node, env] if env.endswith((".mjs", ".js")) and node else [env]
+    here = Path(__file__).resolve().parents[1] / "app" / "svf" / "node_modules" / "@playcanvas" / "splat-transform" / "bin" / "cli.mjs"
+    if here.is_file() and node:
+        return [node, str(here)]
+    exe = shutil.which("splat-transform")
+    return [exe] if exe else None
+
+
+def splat_transform(src: Path, dst: Path, *actions: str, timeout: float = 1800) -> Path:
+    """Convert / filter a splat file with splat-transform (e.g. .sog -> .ply, .ply -> .spz)."""
+    import subprocess
+
+    cmd = splat_transform_cmd()
+    if not cmd:
+        raise FormatError(f"{src.suffix} needs splat-transform on the server (npm i @playcanvas/splat-transform); "
+                          "or export the splat as .ply (SuperSplat: File > Export > PLY)")
+    run = subprocess.run([*cmd, "-w", "-q", str(src), *actions, str(dst)], capture_output=True, text=True,
+                         timeout=timeout)
+    if run.returncode != 0 or not dst.is_file():
+        raise FormatError(f"splat-transform could not convert {src.name}: {(run.stderr or run.stdout).strip()[-300:]}")
+    return dst
+
+
+def read_via_splat_transform(path: Path) -> Cloud:
+    """.ksplat / .sog / .lcc (and SPZ v4+): converted to a 3DGS .ply by splat-transform, then read."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ply = splat_transform(path, Path(tmp) / "splats.ply", "-N")
+        cloud = read_ply(ply, 1_500_000)
+    cloud.info["format"] = path.suffix[1:].lower()
+    return cloud
+
+
 def read_spz(path: Path) -> Cloud:
-    """Niantic .spz (gzip): versions 1-3; positions, opacity and colour are read."""
-    raw = gzip.decompress(path.read_bytes())
+    """Niantic .spz (gzip): versions 1-3 read here; newer versions through splat-transform."""
+    data = path.read_bytes()
+    if not data.startswith(b"\x1f\x8b"):  # SPZ v4+ is not one gzip stream (it starts with its own header)
+        if splat_transform_cmd():
+            return read_via_splat_transform(path)
+        raise FormatError("This SPZ version needs splat-transform on the server (or export .ply instead)")
+    raw = gzip.decompress(data)
     magic, ver, n, _sh, frac, _flags = struct.unpack_from("<IIIBBB", raw, 0)
     if magic != 0x5053474E:
         raise FormatError("not an SPZ file")
     if ver not in (1, 2, 3):
-        raise FormatError(f"SPZ version {ver} not supported (export .ply instead)")
+        if splat_transform_cmd():
+            return read_via_splat_transform(path)
+        raise FormatError(f"SPZ version {ver} needs splat-transform on the server (or export .ply instead)")
     o = 16
     if ver == 1:
         P = np.frombuffer(raw, "<f2", count=3 * n, offset=o).reshape(n, 3).astype(np.float64)

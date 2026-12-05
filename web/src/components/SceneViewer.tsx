@@ -14,6 +14,7 @@ import { PointLayer } from '../viewer/PointLayer'
 import type { ColourMode, Lighting, RenderMode, VoxelModel } from '../viewer/VoxelModel'
 import { ftIn } from '../lib/units'
 import { MODEL_BASE, MODEL_SPAN, modelPayload, type DesignModel } from '../viewer/DesignModel'
+import { SPLAT_BUDGET, spark, type SplatLayer, type SplatQuality } from '../viewer/SplatLayer'
 
 /** What the App can ask of the viewer (analysis, capture, guided walks). */
 export type ViewerApi = {
@@ -48,6 +49,11 @@ export type ViewerProps = {
   /** navigation toolbar shown (opened from the gear key on the left rail); default shown */
   toolsOpen?: boolean
   cloud: PlyCloud | null
+  /** Gaussian splats drawn as splats (its centres are `cloud`, for collision and picking) */
+  splat?: SplatLayer | null
+  showSplats?: boolean
+  /** level-of-detail budget for splats */
+  splatQuality?: SplatQuality
   /** appended design models (BIM / CAD / meshes), drawn with the scan */
   models?: DesignModel[]
   /** changes whenever a model's placement, visibility or opacity changes */
@@ -244,6 +250,7 @@ function World(props: WorldProps) {
     const w = window as unknown as Record<string, unknown>
     w.__nav = {
       ctl,
+      scene,
       state: () => ctl.getState(),
       index: () => {
         const ix = ctl.index
@@ -277,7 +284,7 @@ function World(props: WorldProps) {
       },
       /** hide / show drawn geometry without touching navigation (software-WebGL tests) */
       setDrawn: (on: boolean) => {
-        const objs = [...['voxel-model', 'point-cloud'].map((n) => scene.getObjectByName(n)), ...scene.children.filter((c) => c.name.startsWith('design-model:'))]
+        const objs = [...['voxel-model', 'point-cloud', 'gaussian-splats'].map((n) => scene.getObjectByName(n)), ...scene.children.filter((c) => c.name.startsWith('design-model:'))]
         for (const o of objs) {
           if (!o) continue
           if (!on) { o.userData.wasVisible = o.visible; o.visible = false } else if (o.userData.wasVisible !== undefined) o.visible = o.userData.wasVisible
@@ -422,6 +429,53 @@ function World(props: WorldProps) {
     voxels.paint(props.colourMode, props.systemColour, new Set(props.selectedScene), hl)
     refresh()
   }, [voxels, props.colourMode, props.systemColour, props.selectedScene, props.highlightBoxes, refresh])
+
+  // ------------------------------------------------------------ Gaussian splats (Spark)
+  const splat = props.splat ?? null
+  const sparkRef = useRef<import('@sparkjsdev/spark').SparkRenderer | null>(null)
+  useEffect(() => {
+    if (!splat) return
+    let live = true
+    void spark().then(({ SparkRenderer }) => {
+      if (!live) return
+      if (!sparkRef.current) {
+        // on-demand rendering: Spark re-sorts in a worker and asks for a frame when it is done
+        sparkRef.current = new SparkRenderer({ renderer: gl, onDirty: () => invalidate(), enableLod: true,
+          lodSplatCount: SPLAT_BUDGET[props.splatQuality ?? 'balanced'] })
+        sparkRef.current.name = 'spark-renderer'
+        scene.add(sparkRef.current)
+      }
+      splat.mesh.name = 'gaussian-splats'
+      scene.add(splat.mesh)
+      refresh()
+    })
+    return () => {
+      live = false
+      scene.remove(splat.mesh)
+      void splat.clip(null, scene)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [splat, scene, gl, invalidate, refresh])
+  useEffect(() => () => { if (sparkRef.current) { scene.remove(sparkRef.current); sparkRef.current.dispose?.(); sparkRef.current = null } }, [scene])
+  useEffect(() => {
+    if (!splat) return
+    splat.mesh.visible = props.showSplats !== false
+    refresh()
+  }, [splat, props.showSplats, refresh])
+  useEffect(() => {
+    if (sparkRef.current) { sparkRef.current.lodSplatCount = SPLAT_BUDGET[props.splatQuality ?? 'balanced']; refresh() }
+  }, [props.splatQuality, refresh])
+  useEffect(() => {
+    // the height section and section box cut the splats too (a box SDF edit hides what is outside)
+    if (!splat) return
+    const on = section.on || !!crop
+    if (!on) { void splat.clip(null, scene).then(() => refresh()); return }
+    const big = 1e5
+    const box = new THREE.Box3(
+      new THREE.Vector3(crop ? crop.min.x : -big, Math.max(section.on ? section.min : -big, crop ? crop.min.y : -big), crop ? crop.min.z : -big),
+      new THREE.Vector3(crop ? crop.max.x : big, Math.min(section.on ? section.max : big, crop ? crop.max.y : big), crop ? crop.max.z : big))
+    void splat.clip(box, scene).then(() => refresh())
+  }, [splat, section.on, section.min, section.max, crop, scene, refresh])
 
   // ------------------------------------------------------------ appended design models
   useEffect(() => {
@@ -713,9 +767,10 @@ export function SceneViewer(props: ViewerProps) {
   const hoverFrame = useRef(0)
 
   const built = useMemo(
-    () => buildIndex(props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel, props.models),
+    // splat centres stand in for the points when the splats are shown (collision, picking, measuring)
+    () => buildIndex(props.cloud, props.showPoints || (!!props.splat && props.showSplats !== false), props.pointObjectIndex, props.voxels, props.showModel, props.models),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [props.cloud, props.showPoints, props.pointObjectIndex, props.voxels, props.showModel, props.models, props.modelsRev],
+    [props.cloud, props.showPoints, props.splat, props.showSplats, props.pointObjectIndex, props.voxels, props.showModel, props.models, props.modelsRev],
   )
 
   const onController = useCallback((c: NavigationController | null) => {
