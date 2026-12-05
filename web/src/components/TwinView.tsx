@@ -6,6 +6,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { siemensDatasheet, type SiemensDatasheet } from '../lib/api'
+import type { OpsStats } from '../viewer/OpsSim'
 import {
   DAY, events, fmt, history, kpis, KIND_LABEL, readAsset, STATUS_COLOUR,
   type AssetState, type Sensor, type Status, type TwinAsset, type TwinEvent,
@@ -21,6 +22,17 @@ type Props = {
   onStatus: (s: Record<string, Status>) => void
   selected: string | null
   onSelect: (id: string | null) => void
+  /** the twin's clock, for animations: time, wall-clock reference and rate (0 paused, 1 live, 60 / 600 replay) */
+  onClock?: (t: number, rate: number) => void
+  /** warehouse operations simulation */
+  ops?: {
+    stats: (t: number) => OpsStats
+    on: boolean
+    setOn: (v: boolean) => void
+    routes: boolean
+    setRoutes: (v: boolean) => void
+    schedule: (t: number) => string
+  } | null
 }
 
 const SPEEDS = [1, 60, 600]
@@ -76,7 +88,7 @@ function Datasheet({ article }: { article: string }) {
   )
 }
 
-export default function TwinView({ assets, open, onClose, onExit, onFocus, onStatus, selected, onSelect }: Props) {
+export default function TwinView({ assets, open, onClose, onExit, onFocus, onStatus, selected, onSelect, onClock, ops }: Props) {
   const [live, setLive] = useState(true)
   const [t, setT] = useState(() => Date.now())
   const [playing, setPlaying] = useState(false)
@@ -96,6 +108,8 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
     return () => window.clearInterval(id)
   }, [live, playing, speed])
 
+  useEffect(() => { onClock?.(t, live ? 1 : playing ? speed : 0) }, [t, live, playing, speed, onClock])
+  const os = ops ? ops.stats(t) : null
   const states = useMemo(() => Object.fromEntries(assets.map((a) => [a.id, readAsset(a, t)])) as Record<string, AssetState>, [assets, t])
   const statusSig = assets.map((a) => states[a.id]?.status ?? 'ok').join(',')
   useEffect(() => {
@@ -130,6 +144,8 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
         {Number.isFinite(k.tempF) ? kpi('Zone temp', `${k.tempF.toFixed(1)}°F`, k.tempF > 80 ? 'warn' : 'ok') : null}
         {Number.isFinite(k.cfm) ? kpi('Supply air', `${Math.round(k.cfm).toLocaleString()} CFM`) : null}
         {Number.isFinite(k.storage) ? kpi('Rack fill', `${Math.round(k.storage)}%`) : null}
+        {os ? kpi('Trucks at dock', String(os.trucksDocked)) : null}
+        {os ? kpi('Pallets moved', os.palletsMoved.toLocaleString()) : null}
         {kpi('Alarms', String(k.alarms), k.alarms ? 'alarm' : 'ok')}
         {kpi('Warnings', String(k.warnings), k.warnings ? 'warn' : 'ok')}
         <button type="button" className="pop-close" aria-label="Turn the live twin off" title="Turn the live twin off" onClick={onExit}>×</button>
@@ -200,6 +216,29 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
                   </button>
                 ))}
               </div>
+              {ops && os ? (
+                <div className="twin-group">
+                  <span className="twin-group-label">Operations (simulated)</span>
+                  <dl className="facts">
+                    <div><dt>Trucks at the dock</dt><dd>{os.trucksDocked}</dd></div>
+                    <div><dt>Trucks today</dt><dd>{os.trucksToday}</dd></div>
+                    <div><dt>Pallets put away / picked</dt><dd>{os.putaways} / {os.picks}</dd></div>
+                    <div><dt>Next truck</dt><dd>{os.nextArrival ? new Date(os.nextArrival).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'none today'}</dd></div>
+                  </dl>
+                  <div className="row">
+                    <label className="twin-check"><input type="checkbox" checked={ops.on} onChange={(e) => ops.setOn(e.target.checked)} /> Animate trucks and forklifts</label>
+                    <label className="twin-check"><input type="checkbox" checked={ops.routes} disabled={!ops.on} onChange={(e) => ops.setRoutes(e.target.checked)} /> Forklift routes</label>
+                  </div>
+                  <button type="button" className="secondary small" onClick={() => {
+                    const blob = new Blob([ops.schedule(t)], { type: 'text/csv' })
+                    const a = document.createElement('a')
+                    a.href = URL.createObjectURL(blob)
+                    a.download = 'dock-schedule.csv'
+                    a.click()
+                    setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+                  }}>Download today's dock schedule (CSV)</button>
+                </div>
+              ) : null}
               {groups.map(([kind, list]) => (
                 <div key={kind} className="twin-group">
                   <span className="twin-group-label">{KIND_LABEL[kind as TwinAsset['kind']]}</span>
