@@ -8,6 +8,8 @@
  */
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { M_PER_FT } from '../lib/units'
+import { VoxelModel, type VoxelPayload } from './VoxelModel'
 
 /** metres per unit */
 export const UNITS: Record<string, number> = { um: 1e-6, mm: 0.001, cm: 0.01, dm: 0.1, in: 0.0254, ft: 0.3048, yd: 0.9144, m: 1, km: 1000, mi: 1609.344 }
@@ -60,6 +62,9 @@ const ELEMENT_KEY = /^(e\d+)(?:_\d+)?$/
 
 type Part = { mesh: THREE.Mesh; triEl: Int32Array }
 
+/** a triangles -> voxels conversion: what went in, what came out, how long it took */
+export type VoxelStats = { triangles: number; voxels: number; quads: number; dims: number[]; sizeM: number; ms: number; resolution: number }
+
 export class DesignModel {
   readonly id: string
   name: string
@@ -74,6 +79,12 @@ export class DesignModel {
   private highlightMesh: THREE.Mesh | null = null
   private sampleCache: { spacing: number; pos: Float32Array; el: Int32Array } | null = null
   private planes: THREE.Plane[] = []
+  /** the same model as voxels (triangles -> voxels), drawn instead of the triangles while `asVoxels` */
+  voxel: VoxelModel | null = null
+  voxelStats: VoxelStats | null = null
+  asVoxels = false
+  /** the file it came from (a mesh can be handed to the spatial engine as a scan) */
+  file: File | null = null
 
   constructor(id: string, name: string, root: THREE.Object3D, info: Partial<ModelInfo>) {
     this.id = id
@@ -242,6 +253,17 @@ export class DesignModel {
     this.group.rotation.set(0, THREE.MathUtils.degToRad(p.rot), 0)
     this.group.scale.setScalar(this.scale)
     this.group.visible = p.visible
+    const vox = this.asVoxels && !!this.voxel
+    for (const { mesh } of this.parts) mesh.visible = !vox
+    if (this.lines) this.lines.visible = !vox
+    if (this.voxel) {
+      this.voxel.mesh.visible = vox
+      const m = this.voxel.material
+      m.opacity = p.opacity
+      m.transparent = p.opacity < 0.99
+      m.depthWrite = p.opacity >= 0.99
+      m.needsUpdate = true
+    }
     this.group.updateMatrixWorld(true)
     for (const { mesh } of this.parts) {
       const m = mesh.material as THREE.MeshStandardMaterial
@@ -272,6 +294,7 @@ export class DesignModel {
       m.clipShadows = true
     }
     if (this.lines) (this.lines.material as THREE.Material).clippingPlanes = planes
+    if (this.voxel) { this.voxel.material.clippingPlanes = planes; this.voxel.material.clipShadows = true }
     if (this.highlightMesh) (this.highlightMesh.material as THREE.Material).clippingPlanes = planes
   }
 
@@ -429,7 +452,114 @@ export class DesignModel {
     return [...m.entries()].sort((x, y) => y[1] - x[1])
   }
 
+  /**
+   * Triangles to voxels (surface voxelization): every triangle is rasterised into a regular grid, each voxel
+   * keeping its element, category and colour. The voxel copy draws as greedy-meshed chunks (a wall of
+   * thousands of triangles becomes a few quads) and gives the model the same voxel form the scans have.
+   * `resolution`: voxels along the model's longest side.
+   */
+  voxelize(resolution = 192): VoxelStats {
+    const t0 = performance.now()
+    if (this.voxel) { this.group.remove(this.voxel.mesh); this.voxel.dispose(); this.voxel = null }
+    const box = this.localBox()
+    const size = box.getSize(new THREE.Vector3())
+    const vs = Math.max(size.x, size.y, size.z, 1e-6) / Math.max(8, resolution)
+    const min = box.min.clone().subScalar(vs * 0.5)
+    const dims = [0, 1, 2].map((k) => Math.max(1, Math.ceil((size.getComponent(k) + vs) / vs)))
+    const [X, Y, Z] = dims
+    const cellOf = new Map<number, number>()
+    let cap = 1 << 16
+    let ijk = new Uint16Array(cap * 3), rgb = new Uint8Array(cap * 3), cls = new Uint8Array(cap), obj = new Int16Array(cap)
+    let n = 0
+    const classes: Record<string, number> = { unclassified: 0 }
+    const classOf = (el: number) => {
+      const c = (this.info.elements[this.keys[el]]?.category || 'unclassified').toLowerCase().replace(/\s+/g, '_').slice(0, 40)
+      let code = classes[c]
+      if (code === undefined) { code = Object.keys(classes).length; if (code > 254) return 0; classes[c] = code }
+      return code
+    }
+    const inv = 1 / vs
+    const mark = (x: number, y: number, z: number, el: number, r: number, g: number, b: number) => {
+      const i = Math.min(X - 1, Math.max(0, Math.floor((x - min.x) * inv)))
+      const j = Math.min(Y - 1, Math.max(0, Math.floor((y - min.y) * inv)))
+      const k = Math.min(Z - 1, Math.max(0, Math.floor((z - min.z) * inv)))
+      const key = (k * Y + j) * X + i
+      if (cellOf.has(key)) return
+      if (n === cap) {
+        cap *= 2
+        const a = new Uint16Array(cap * 3); a.set(ijk); ijk = a
+        const c = new Uint8Array(cap * 3); c.set(rgb); rgb = c
+        const d = new Uint8Array(cap); d.set(cls); cls = d
+        const e = new Int16Array(cap); e.set(obj); obj = e
+      }
+      cellOf.set(key, n)
+      ijk[3 * n] = i; ijk[3 * n + 1] = j; ijk[3 * n + 2] = k
+      rgb[3 * n] = r; rgb[3 * n + 1] = g; rgb[3 * n + 2] = b
+      cls[n] = classOf(el)
+      obj[n] = el < 32767 ? el : -1
+      n++
+    }
+    let triangles = 0
+    const half = vs * 0.5
+    for (const { mesh, triEl } of this.parts) {
+      const hex = ((mesh.material as THREE.MeshStandardMaterial).color ?? new THREE.Color(0xb9c2cc)).getHex()
+      const r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255
+      const p = (mesh.geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array
+      triangles += triEl.length
+      for (let t = 0; t < triEl.length; t++) {
+        const o = t * 9, el = triEl[t]
+        const ax = p[o], ay = p[o + 1], az = p[o + 2]
+        const ux = p[o + 3] - ax, uy = p[o + 4] - ay, uz = p[o + 5] - az
+        const wx = p[o + 6] - ax, wy = p[o + 7] - ay, wz = p[o + 8] - az
+        const longest = Math.sqrt(Math.max(ux * ux + uy * uy + uz * uz, wx * wx + wy * wy + wz * wz, (ux - wx) ** 2 + (uy - wy) ** 2 + (uz - wz) ** 2))
+        // samples at most half a voxel apart: no holes in the surface
+        const steps = Math.max(1, Math.ceil(longest / half))
+        for (let a = 0; a <= steps; a++) for (let c = 0; c <= steps - a; c++) {
+          const fa = a / steps, fc = c / steps
+          mark(ax + ux * fa + wx * fc, ay + uy * fa + wy * fc, az + uz * fa + wz * fc, el, r, g, b)
+        }
+        mark(ax + (ux + wx) / 3, ay + (uy + wy) / 3, az + (uz + wz) / 3, el, r, g, b)
+      }
+    }
+    // line work (pipes drawn as lines, CAD edges) as a thin row of voxels
+    if (this.lines) {
+      const p = (this.lines.geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array
+      for (let sgi = 0; sgi < this.lineEl.length; sgi++) {
+        const o = sgi * 6
+        const L = Math.hypot(p[o + 3] - p[o], p[o + 4] - p[o + 1], p[o + 5] - p[o + 2])
+        const steps = Math.max(1, Math.ceil(L / half))
+        for (let q = 0; q <= steps; q++) {
+          const f = q / steps
+          mark(p[o] + (p[o + 3] - p[o]) * f, p[o + 1] + (p[o + 4] - p[o + 1]) * f, p[o + 2] + (p[o + 5] - p[o + 2]) * f, this.lineEl[sgi], 150, 160, 172)
+        }
+      }
+    }
+    const bytes = (a: ArrayBufferView, len: number) => new Uint8Array(a.buffer.slice(0, len))
+    // the payload is in 'feet' only by name: the model's own units go through VoxelModel's ft scale unchanged
+    const payload: VoxelPayload = {
+      voxel_size_ft: vs / M_PER_FT, origin_ft: [min.x / M_PER_FT, min.y / M_PER_FT, min.z / M_PER_FT], dims, n,
+      ijk: bytes(ijk, n * 6), rgb: bytes(rgb, n * 3), cls: bytes(cls, n), obj: bytes(obj, n * 2), classes,
+    }
+    const vm = new VoxelModel(payload, new THREE.Matrix4())
+    vm.paint('materials', () => null, new Set())
+    vm.material.clippingPlanes = this.planes
+    this.group.add(vm.mesh)
+    this.voxel = vm
+    this.asVoxels = true
+    const sizeM = vs * this.scale
+    this.voxelStats = { triangles, voxels: n, quads: vm.stats.quads, dims, sizeM, ms: Math.round(performance.now() - t0), resolution }
+    this.applyPlacement()
+    return this.voxelStats
+  }
+
+  /** draw the triangles or the voxels */
+  showVoxels(on: boolean): void {
+    this.asVoxels = on && !!this.voxel
+    this.applyPlacement()
+  }
+
   dispose(): void {
+    if (this.voxel) { this.group.remove(this.voxel.mesh); this.voxel.dispose(); this.voxel = null }
     this.highlight(null)
     for (const { mesh } of this.parts) { mesh.geometry.dispose(); (mesh.material as THREE.Material).dispose() }
     if (this.lines) { this.lines.geometry.dispose(); (this.lines.material as THREE.Material).dispose() }
