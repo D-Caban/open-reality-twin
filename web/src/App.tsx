@@ -1740,7 +1740,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                     ? 'Generation is not available on this server.'
                     : modelFmts?.generate_provider === 'fal'
                       ? 'Hunyuan 3D on fal (paid, fast): a textured model, stood on the floor at the height you give.'
-                      : 'Free: Microsoft TRELLIS on Hugging Face (shared GPU, a daily quota, may queue). A text prompt is drawn as a picture first. Stood on the floor at the height you give.'}
+                      : 'Free: TRELLIS (Microsoft) on Hugging Face (shared GPU, a daily quota, may queue). A text prompt is drawn as a picture first. Stood on the floor at the height you give.'}
                 </p>
               </details>
               {modelBusy ? (

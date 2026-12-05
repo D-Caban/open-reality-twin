@@ -1,6 +1,6 @@
 """Free generative 3-D through public Hugging Face Spaces (no fal account needed).
 
-  photo -> 3-D   microsoft/TRELLIS (MIT): image -> structured latents -> textured GLB
+  photo -> 3-D   TRELLIS (Microsoft, MIT; community Space, then TRELLIS.2): textured GLB
   text  -> 3-D   a free text-to-image Space (FLUX.1 [schnell]) makes a picture first, then TRELLIS
 
 Spaces run on Hugging Face's shared ZeroGPU: free, but with a daily GPU quota per account (anonymous calls get the
@@ -8,7 +8,7 @@ least) and a queue. Set HF_TOKEN (a free read token from huggingface.co/settings
 account raises it further. Spaces are demos their owners can change or pause, so errors say so plainly.
 
   HF_TOKEN                     Hugging Face access token (optional, recommended)
-  ORT_HF_IMAGE_3D_SPACE        default microsoft/TRELLIS
+  ORT_HF_IMAGE_3D_SPACE        comma list, default trellis-community/TRELLIS,microsoft/TRELLIS.2
   ORT_HF_TEXT_IMAGE_SPACE      default black-forest-labs/FLUX.1-schnell
 """
 
@@ -21,7 +21,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-IMAGE_3D_SPACE = os.environ.get("ORT_HF_IMAGE_3D_SPACE", "microsoft/TRELLIS")
+# tried in order: Spaces come and go (microsoft/TRELLIS itself has been down), so there is a fallback
+IMAGE_3D_SPACES = [x for x in os.environ.get("ORT_HF_IMAGE_3D_SPACE", "trellis-community/TRELLIS,microsoft/TRELLIS.2").split(",") if x]
+IMAGE_3D_SPACE = IMAGE_3D_SPACES[0]
 TEXT_IMAGE_SPACE = os.environ.get("ORT_HF_TEXT_IMAGE_SPACE", "black-forest-labs/FLUX.1-schnell")
 
 
@@ -74,28 +76,60 @@ def text_to_image(prompt: str, dest: Path, progress: Callable[[str], None]) -> P
     return dest
 
 
-def image_to_glb(image: Path, dest: Path, progress: Callable[[str], None], quality: str = "fast") -> Path:
+def _trellis(c, image: Path, quality: str, progress: Callable[[str], None]) -> str:
+    """TRELLIS (v1) Space: one call generates and extracts the GLB."""
     from gradio_client import handle_file
 
     try:
-        c = _client(IMAGE_3D_SPACE)
-        try:  # the Space makes a per-session folder on page load; an API client has to ask for it
-            c.predict(api_name="/start_session")
-        except Exception:  # noqa: BLE001 — older versions have no such endpoint
-            pass
-        progress("removing the background")
-        pre = _path(c.predict(image=handle_file(str(image)), api_name="/preprocess_image"))
-        progress("generating the 3-D model (free Space; this can queue)")
-        c.predict(image=handle_file(pre), multiimages=[], seed=0, ss_guidance_strength=7.5, ss_sampling_steps=12,
-                  slat_guidance_strength=3.0, slat_sampling_steps=12, multiimage_algo="stochastic",
-                  api_name="/image_to_3d")
-        progress("extracting a textured mesh")
-        glb = _path(c.predict(mesh_simplify=0.95 if quality == "fast" else 0.9,
-                              texture_size=1024 if quality == "fast" else 2048, api_name="/extract_glb"))
-    except Exception as exc:  # noqa: BLE001
-        raise _friendly(exc, IMAGE_3D_SPACE) from exc
-    shutil.copyfile(glb, dest)
-    return dest
+        c.predict(api_name="/start_session")
+    except Exception:  # noqa: BLE001 — not every version exposes it
+        pass
+    progress("removing the background")
+    pre = _path(c.predict(image=handle_file(str(image)), api_name="/preprocess_image"))
+    progress("generating the 3-D model (free Space; this can queue)")
+    out = c.predict(image=handle_file(pre), multiimages=[], seed=0, ss_guidance_strength=7.5, ss_sampling_steps=12,
+                    slat_guidance_strength=3.0, slat_sampling_steps=12, multiimage_algo="stochastic",
+                    mesh_simplify=0.95 if quality == "fast" else 0.9, texture_size=1024 if quality == "fast" else 2048,
+                    api_name="/generate_and_extract_glb")
+    # (video, 3-D view, download): the model file is the last one
+    return _path(out[-1] if isinstance(out, (list, tuple)) else out)
+
+
+def _trellis2(c, image: Path, quality: str, progress: Callable[[str], None]) -> str:
+    """TRELLIS.2 Space."""
+    from gradio_client import handle_file
+
+    try:
+        c.predict(api_name="/start_session")
+    except Exception:  # noqa: BLE001
+        pass
+    progress("removing the background")
+    pre = _path(c.predict(input=handle_file(str(image)), api_name="/preprocess_image"))
+    progress("generating the 3-D model (free Space; this can queue)")
+    out = c.predict(image=handle_file(pre), seed=0, resolution="512" if quality == "fast" else "1024",
+                    decimation_target=60_000 if quality == "fast" else 250_000,
+                    texture_size=1024 if quality == "fast" else 2048, api_name="/generate_glb")
+    return _path(out)
+
+
+ADAPTERS = {"TRELLIS.2": _trellis2}
+
+
+def image_to_glb(image: Path, dest: Path, progress: Callable[[str], None], quality: str = "fast") -> Path:
+    errors = []
+    for space in IMAGE_3D_SPACES:
+        adapter = next((f for k, f in ADAPTERS.items() if space.endswith(k)), _trellis)
+        try:
+            glb = adapter(_client(space), image, quality, progress)
+            shutil.copyfile(glb, dest)
+            return dest
+        except Exception as exc:  # noqa: BLE001 — try the next Space
+            err = _friendly(exc, space)
+            if "quota" in str(err):
+                raise err from exc  # the quota is per account: another Space will not help
+            errors.append(str(err))
+            progress(f"{space} failed; trying the next free Space")
+    raise RuntimeError("No free image-to-3D Space worked: " + " | ".join(errors))
 
 
 def generate(out_dir: Path, progress: Callable[[str], None], *, prompt: str | None = None,
@@ -115,7 +149,7 @@ def generate(out_dir: Path, progress: Callable[[str], None], *, prompt: str | No
         else:
             raise ValueError("Give a prompt or a photo")
         raw = image_to_glb(img, out_dir / "generated.glb", progress, quality)
-    info = finish(raw, out_dir, height_m=height_m, name=name, source=IMAGE_3D_SPACE, prompt=prompt)
+    info = finish(raw, out_dir, height_m=height_m, name=name, source="huggingface", prompt=prompt)
     info["format"] = "Generated (Hugging Face, free)"
     import json
 

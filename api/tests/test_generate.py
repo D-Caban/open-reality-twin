@@ -106,16 +106,16 @@ def test_free_hugging_face_route(monkeypatch, tmp_path):
                 return (str(png), 1)
             if api_name == "/preprocess_image":
                 return str(png)
-            if api_name == "/extract_glb":
-                return (str(glb), str(glb))
+            if api_name == "/generate_and_extract_glb":
+                return ("video.mp4", str(glb), str(glb))
             return None
 
     monkeypatch.setattr(hfspaces, "_client", FakeClient)
     out = tmp_path / "out"
     out.mkdir()
     info = hfspaces.generate(out, lambda s: None, prompt="a pallet", height_m=0.3048)
-    assert [c[1] for c in calls] == ["/infer", "/start_session", "/preprocess_image", "/image_to_3d", "/extract_glb"]
-    assert calls[0][0] == hfspaces.TEXT_IMAGE_SPACE and calls[-1][0] == hfspaces.IMAGE_3D_SPACE
+    assert [c[1] for c in calls] == ["/infer", "/start_session", "/preprocess_image", "/generate_and_extract_glb"]
+    assert calls[0][0] == hfspaces.TEXT_IMAGE_SPACE and calls[-1][0] == hfspaces.IMAGE_3D_SPACES[0]
     assert abs(info["bbox_m"][1][1] - 0.3048) < 1e-3 and "free" in info["format"]
 
 

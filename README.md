@@ -70,7 +70,7 @@ On each appended model's card (Models panel):
   model surface: ≤ ¼″, ¼–½″, ½–1″, 1–2″, > 2″, and grey for things the model does not have (beyond 1 ft).
 - **Generate a 3-D model** (photo or text), stood on the floor at the height you give (feet).
   API: `POST /models/generate {prompt | image, quality, height_ft}`.
-  - **Free (default):** public Hugging Face Spaces: Microsoft TRELLIS (MIT) for photo to 3-D, and a FLUX.1
+  - **Free (default):** public Hugging Face Spaces: TRELLIS (Microsoft, MIT; the community Space, falling back to TRELLIS.2) for photo to 3-D, and a FLUX.1
     [schnell] Space draws a prompt as a picture first. Shared GPU with a daily quota and a queue; set `HF_TOKEN`
     (free read token) for a bigger quota. Spaces: `ORT_HF_IMAGE_3D_SPACE`, `ORT_HF_TEXT_IMAGE_SPACE`.
   - **Paid (optional):** with `FAL_KEY` set, fal's Hunyuan 3D is used instead (faster, no quota; billed per
