@@ -11,7 +11,7 @@ import * as THREE from 'three'
 import type { RayHit, SpatialIndex } from './SpatialIndex'
 
 export type Tool =
-  | 'select' | 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'zoomWindow'
+  | 'pointer' | 'select' | 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'zoomWindow'
   | 'walk' | 'fly' | 'lookAround' | 'lookAt' | 'measure' | 'point'
 
 export const FIRST_PERSON: Tool[] = ['walk', 'fly', 'lookAround']
@@ -100,7 +100,7 @@ export const DEFAULT_SETTINGS: NavSettings = {
 
 /** Tool shortcuts (digits are free in every mode: WASD / QE / arrows drive walk and fly). */
 export const TOOL_KEYS: Record<Tool, string> = {
-  select: '1', orbit: '2', freeOrbit: '3', pan: '4', zoom: '5', zoomWindow: '6',
+  pointer: 'v', select: '1', orbit: '2', freeOrbit: '3', pan: '4', zoom: '5', zoomWindow: '6',
   walk: '7', fly: '8', lookAround: '9', lookAt: '0', measure: 'm', point: 'p',
 }
 
@@ -137,7 +137,7 @@ type Drag = {
   /** world point grabbed at drag start (pan / zoom drag) */
   grab: THREE.Vector3 | null
   depth: number
-  mode: 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'look' | 'window' | 'drive' | 'rise' | 'none'
+  mode: 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'look' | 'window' | 'drive' | 'rise' | 'lift' | 'none'
   /** revizto: the left drag orbits, a click (no drag) selects */
   clickSelects?: boolean
 }
@@ -166,7 +166,7 @@ export class NavigationController {
   index: SpatialIndex | null = null
   settings: NavSettings = { ...DEFAULT_SETTINGS }
   hooks: NavHooks
-  tool: Tool = 'orbit'
+  tool: Tool = 'pointer'
   readonly pivot = new THREE.Vector3()
   /** home view (ViewCube home, H key) */
   home: { pos: THREE.Vector3; quat: THREE.Quaternion } | null = null
@@ -180,6 +180,8 @@ export class NavigationController {
   private anim: Anim | null = null
   private zoomQueue: { amount: number; toward: THREE.Vector3; limit: number } | null = null
   private vy = 0 // walk vertical speed
+  /** Walk, middle drag: height still to rise (+) or sink (-), eased in over the next frames */
+  private lift = 0
   private windowEl: HTMLDivElement
   private cleanup: (() => void)[] = []
   private lastPointer = new THREE.Vector2()
@@ -379,7 +381,7 @@ export class NavigationController {
 
   /** Back to Orbit without moving the camera (exit button, Escape). */
   exitToOrbit() {
-    this.setTool('orbit')
+    this.setTool('pointer')
   }
 
   /** Free orbit can roll the camera: bring the horizon back level (animated). */
@@ -624,7 +626,7 @@ export class NavigationController {
       // right: look in first person; Revizto pans, Navisworks orbits
       mode = firstPerson ? 'look' : revizto ? 'pan' : 'orbit'
     } else if (e.button === 0) {
-      mode = ({ select: 'none', orbit: 'orbit', freeOrbit: 'freeOrbit', pan: 'pan', zoom: 'zoom', zoomWindow: 'window',
+      mode = ({ pointer: 'orbit', select: 'none', orbit: 'orbit', freeOrbit: 'freeOrbit', pan: 'pan', zoom: 'zoom', zoomWindow: 'window',
         walk: 'look', fly: 'look', lookAround: 'look', lookAt: 'none', measure: 'none', point: 'none' } as const)[t]
       if (drives) mode = 'drive'
       if (revizto && (t === 'select' || t === 'orbit')) {
@@ -632,6 +634,17 @@ export class NavigationController {
         mode = 'orbit'
         clickSelects = true
       }
+    }
+    if (t === 'pointer') {
+      // Pointer: a drag on the model orbits the point you last zoomed to (or clicked); a drag on empty
+      // space, Shift-drag, or a right / middle drag pans. A click selects.
+      mode = e.button === 0 && hit && !e.shiftKey ? 'orbit' : e.button === 0 || e.button === 1 || e.button === 2 ? 'pan' : 'none'
+      clickSelects = e.button === 0
+    }
+    if (t === 'walk' && e.button === 1) {
+      // Walk, middle drag: push forward to rise, pull back to sink, eased so the eye glides
+      mode = 'lift'
+      if (st.gravity) this.setSettings({ gravity: false, freeMove: true })
     }
     const pivotBefore = this.pivot.clone()
     if (mode === 'orbit' && e.button === 0 && revizto && hit) {
@@ -658,6 +671,7 @@ export class NavigationController {
     }
     const d = this.drag
     if (!d) return
+    const st = this.settings
     const dx = e.clientX - d.lastX, dy = e.clientY - d.lastY
     d.lastX = e.clientX
     d.lastY = e.clientY
@@ -670,6 +684,7 @@ export class NavigationController {
       case 'look': this.look(dx, dy); break
       case 'drive': break // rate control: update() reads the offset from where the button went down
       case 'rise': this.rise(dx, dy); break
+      case 'lift': this.lift += -dy * 0.025 * Math.max(st.walkSpeed / 1.6, 0.5); break
       case 'zoom': {
         // drag up = in, toward the point grabbed at drag start
         const toward = d.grab ?? this.camera.position.clone().addScaledVector(this.forward(), d.depth)
@@ -784,6 +799,11 @@ export class NavigationController {
     const hit = this.pick(e.clientX, e.clientY)
     const ray = this.rayAt(e.clientX, e.clientY)
     const toward = hit ? hit.point : ray.at(this.focusDistance(), new THREE.Vector3())
+    if (this.tool === 'pointer' && hit) {
+      // the point you zoom to is what the next drag orbits around
+      this.pivot.copy(hit.point)
+      this.pivotFlashUntil = performance.now() + 700
+    }
     const fraction = notches > 0 ? 1 - Math.pow(1 - this.settings.zoomStep, notches) : -(Math.pow(1 + this.settings.zoomStep, -notches) - 1)
     const q = this.zoomQueue
     this.zoomQueue = { amount: (q?.amount ?? 0) + fraction, toward, limit: hit ? this.nearLimit() : 0 }
@@ -858,7 +878,7 @@ export class NavigationController {
       if (this.drag) return this.cancelDrag(true)
       if (this.path) { this.path = null; this.changed(); return }
       if (this.anim) { this.anim = null; return }
-      if (this.tool !== 'orbit' && this.tool !== 'select') return this.exitToOrbit()
+      if (this.tool !== 'pointer' && this.tool !== 'orbit' && this.tool !== 'select') return this.exitToOrbit()
       return
     }
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -959,6 +979,15 @@ export class NavigationController {
     // walk / fly move only once a transition has landed (both write the camera position)
     if (!this.anim && this.drag?.mode === 'drive') moved = this.turnByDrive(Math.min(frameDt, 0.25)) || moved
     if (!this.anim && (this.tool === 'walk' || this.tool === 'fly')) moved = this.turnByKeys(Math.min(frameDt, 0.25)) || moved
+    if (!this.anim && this.tool === 'walk' && Math.abs(this.lift) > 1e-4) {
+      const step = Math.abs(this.lift) < 0.002 ? this.lift : this.lift * Math.min(1, Math.min(frameDt, 0.25) * 7)
+      const c = this.camera
+      const next = c.position.clone().setY(c.position.y + step)
+      if (!this.settings.collision || this.bodyFree(next) || !this.bodyFree(c.position)) { c.position.copy(next); this.lift -= step }
+      else this.lift = 0
+      this.vy = 0
+      moved = true
+    }
     if (!this.anim && (this.tool === 'walk' || this.tool === 'fly')) {
       let left = Math.min(frameDt, 0.25)
       while (left > 1e-6) {

@@ -335,7 +335,7 @@ function World(props: WorldProps) {
       homeKey.current = key
       const ms = ctl.settings.transitionMs
       ctl.settings.transitionMs = 0
-      ctl.setTool('orbit')
+      ctl.setTool('pointer')
       ctl.viewFrom(new THREE.Vector3(0.55, 0.62, 1))
       ctl.settings.transitionMs = ms
       ctl.setHomeFromCurrent()
@@ -348,7 +348,7 @@ function World(props: WorldProps) {
   useEffect(() => {
     const ctl = props.ctlRef.current
     if (!ctl || !props.flyTo || props.flyTo.box.isEmpty()) return
-    if (ctl.tool === 'walk' || ctl.tool === 'fly' || ctl.tool === 'lookAround') ctl.setTool('orbit')
+    if (ctl.tool === 'walk' || ctl.tool === 'fly' || ctl.tool === 'lookAround') ctl.setTool('pointer')
     ctl.frameBox(props.flyTo.box.clone().expandByScalar(0.3))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.flyTo])
@@ -767,7 +767,7 @@ export function SceneViewer(props: ViewerProps) {
   const pendingRef = useRef<THREE.Vector3 | null>(null)
   const [following, setFollowing] = useState(false)
   const [ctl, setCtl] = useState<NavigationController | null>(null)
-  const [tool, setTool] = useState<Tool>('orbit')
+  const [tool, setTool] = useState<Tool>('pointer')
   const [settings, setSettings] = useState<NavSettings | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const liveProps = useRef(props)

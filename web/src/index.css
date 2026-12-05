@@ -406,6 +406,8 @@ button.tw:hover { color: var(--text); }
 .viewer.tool-zoom canvas { cursor: ns-resize; }
 .viewer.tool-zoomWindow canvas, .viewer.tool-lookAt canvas { cursor: crosshair; }
 .viewer.tool-select canvas { cursor: default; }
+.viewer.tool-pointer canvas { cursor: default; }
+.viewer.tool-pointer canvas:active { cursor: grabbing; }
 .viewer.tool-walk canvas, .viewer.tool-fly canvas, .viewer.tool-lookAround canvas { cursor: all-scroll; }
 .viewer.scheme-revizto.tool-select canvas, .viewer.scheme-revizto.tool-orbit canvas { cursor: default; }
 .viewer.scheme-revizto.tool-select canvas:active, .viewer.scheme-revizto.tool-orbit canvas:active { cursor: grabbing; }
@@ -486,10 +488,10 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .nav-scheme-help dt { color: var(--text); }
 .nav-scheme-help dd { margin: 0; color: var(--muted); }
 .nav-hud {
-  position: absolute; left: 50%; top: 54px; transform: translateX(-50%); z-index: 9; display: flex; align-items: center; gap: 0.6rem;
+  position: absolute; left: 56px; top: 54px; transform: none; z-index: 9; display: flex; align-items: center; gap: 0.6rem;
   padding: 0.4rem 0.45rem 0.4rem 0.8rem; border-radius: 10px; background: rgba(16, 21, 28, 0.88); border: 1px solid var(--line-2);
   -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-  font-size: 12.5px; white-space: nowrap; max-width: calc(100% - 24px); overflow-x: auto;
+  font-size: 12.5px; white-space: nowrap; max-width: calc(100% - 206px); overflow-x: auto;
 }
 .nav-hud-mode { display: inline-flex; gap: 0.35rem; align-items: center; color: var(--select); font-weight: 600; }
 .nav-hud-keys { color: var(--muted); font-size: 12px; }
@@ -564,7 +566,6 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .askdock > * { pointer-events: auto; }
 .viewport.twin-on .askdock { bottom: 76px; }
 .askrow { display: flex; gap: 8px; align-items: center; }
-.ask-step { height: 40px; flex: none; }
 .askbar {
   position: relative; flex: 1; min-width: 0; display: flex; align-items: center; gap: 0.35rem;
   height: 54px; padding: 0 7px 0 8px; border-radius: 14px;
@@ -669,6 +670,30 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
   position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 1rem; text-align: center;
   background: rgba(95, 211, 255, 0.1); border: 2px dashed rgba(95, 211, 255, 0.75); font-size: 18px; pointer-events: none;
 }
+
+/* three steps: voxelize (perception), segment (scene understanding), ask (spatial reasoning) */
+.steps {
+  list-style: none; margin: 0; padding: 6px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+  border-radius: 12px; background: rgba(16, 21, 28, 0.9); border: 1px solid rgba(255, 255, 255, 0.09);
+  -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
+}
+.step { position: relative; display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; gap: 0.35rem 0.55rem; align-items: start; padding: 0.55rem 0.6rem; border-radius: 8px; border: 1px solid transparent; }
+.step + .step::before { content: ''; position: absolute; left: -6px; top: 50%; width: 6px; height: 1px; background: var(--line-2); }
+.step-n { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; font-size: 12px; font-weight: 600; background: var(--line); color: var(--muted); }
+.step-text { display: grid; gap: 0.05rem; min-width: 0; }
+.step-text strong { font-size: 13.5px; font-weight: 600; }
+.step-kind { font-size: 11.5px; color: var(--muted); }
+.step-note { font-size: 11.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.step .btn { grid-column: 1 / -1; justify-self: stretch; }
+.step.next { background: var(--select-soft); border-color: rgba(95, 211, 255, 0.4); }
+.step.next .step-n { background: var(--select); color: var(--select-ink); }
+.step.next.reason { background: var(--reason-soft); border-color: rgba(242, 173, 76, 0.45); }
+.step.next.reason .step-n { background: var(--reason); color: var(--reason-ink); }
+.step.running { border-color: var(--line-2); }
+.step.running .step-n { background: var(--line-2); color: var(--text); animation: voxel-think 1.1s steps(4) infinite; }
+.step.done .step-n { background: rgba(76, 195, 138, 0.18); color: var(--ok); }
+.step.done .step-note { color: var(--muted); }
+.step.locked { opacity: 0.5; }
 
 /* ---------------------------------------------------------------- welcome (the empty workspace) */
 .welcome {
@@ -820,6 +845,10 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
   .route-chip { flex: 1 0 100%; }
   .askbar { flex: 1 0 100%; height: 50px; }
   .thread { max-height: 30vh; }
+  .steps { gap: 4px; padding: 4px; }
+  .step { padding: 0.4rem; gap: 0.25rem 0.4rem; }
+  .step-kind { display: none; }
+  .step-text strong { font-size: 12.5px; }
   .twin-kpis { left: 8px; right: 104px; top: 50px; max-width: calc(100% - 112px); margin-inline: 0; }
   .twin-timeline { width: calc(100% - 16px); bottom: 8px; }
   .viewport.twin-on .askdock { bottom: 64px; }
