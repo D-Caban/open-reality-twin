@@ -49,6 +49,8 @@ import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
 import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
 import { isSplatFile, SplatLayer, type SplatQuality } from './viewer/SplatLayer'
+import TwinView from './components/TwinView'
+import { buildTwin, STATUS_COLOUR, type Status as TwinStatus, type TwinAsset } from './lib/twin'
 import { deviation as measureDeviation, registerModel, type Deviation, type FitResult } from './viewer/ScanFit'
 import { DesignModel, LOCAL_MODEL_EXT, MODEL_BASE, MODEL_SPAN, parseGlb, parseLocalModel, UNIT_NAMES, type ModelInfo, type Placement } from './viewer/DesignModel'
 import {
@@ -64,7 +66,7 @@ import {
 } from './viewer/VoxelModel'
 
 type Mode = 'landing' | 'app'
-type Panel = 'scan' | 'models' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'kg' | 'views' | 'points' | 'info'
+type Panel = 'scan' | 'twin' | 'models' | 'display' | 'systems' | 'objects' | 'layout' | 'clash' | 'kg' | 'views' | 'points' | 'info'
 type SavedView = { name: string; pos: number[]; quat: number[]; up: number[] }
 type FitInfo = {
   box: THREE.Box3; ok: boolean; clashes: { label: string; k?: number; cells: number }[]
@@ -226,6 +228,10 @@ export default function App() {
   const genPhotoRef = useRef<HTMLInputElement>(null)
   const [fits, setFits] = useState<Record<string, FitResult>>({})
   const [dev, setDev] = useState<(Deviation & { model: string; name: string }) | null>(null)
+  // the live operations twin (KPIs, timeline, equipment, Siemens product data)
+  const [twinOn, setTwinOn] = useState(false)
+  const [twinStatus, setTwinStatus] = useState<Record<string, TwinStatus>>({})
+  const [twinSel, setTwinSel] = useState<string | null>(null)
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
   const probeSink = useRef<((h: RayHit | null) => void) | null>(null)
   const onHover = useCallback((h: RayHit | null) => probeSink.current?.(h), [])
@@ -314,12 +320,26 @@ export default function App() {
 
   const sceneIndex = useMemo(() => new Map((sceneDoc?.objects ?? []).map((o, k) => [o.id, k])), [sceneDoc])
   const systemColours = useMemo(() => new Map((sceneDoc?.systems ?? []).map((s) => [s.id, s.colour])), [sceneDoc])
+  const twinAssets = useMemo<TwinAsset[]>(() => (sceneDoc ? buildTwin(sceneDoc) : []), [sceneDoc])
+  /** scene object id -> status colour of the equipment it belongs to (while the live twin is on) */
+  const twinObjColour = useMemo(() => {
+    const m = new Map<string, string>()
+    if (!twinOn) return m
+    // equipment that needs attention, and the selected one, light up; healthy equipment keeps its look
+    for (const a of twinAssets) {
+      const st = twinStatus[a.id] ?? 'ok'
+      if (st === 'ok' && a.id !== twinSel) continue
+      for (const id of a.objects) m.set(id, a.id === twinSel && st === 'ok' ? '#4aa3ff' : STATUS_COLOUR[st])
+    }
+    return m
+  }, [twinOn, twinAssets, twinStatus, twinSel])
   const systemColour = useCallback(
     (obj: number) => {
+      if (twinOn) return twinObjColour.get(sceneDoc?.objects[obj]?.id ?? '') ?? null
       const sys = sceneDoc?.objects[obj]?.mep?.system
       return sys ? systemColours.get(sys) ?? null : null
     },
-    [sceneDoc, systemColours],
+    [sceneDoc, systemColours, twinOn, twinObjColour],
   )
 
   // ------------------------------------------------------------------ per-file memory: views, labels, attributes, pins
@@ -1193,6 +1213,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setShowModel(true)
       setShowPoints(false)
       setBusy(null)
+      // the demo opens as an operating twin: live readings, alarms and the equipment's product data
+      if (new URLSearchParams(window.location.search).get('twin') !== '0') { setTwinOn(true); setPanel('twin') }
       // with the API running, the same scene graph answers questions and makes deliverables
       try {
         const job = await importScene(doc, 'warehouse-scene.json')
@@ -1427,6 +1449,27 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const selEl = selModel ? designModels[selModel.index]?.element(selModel.el) ?? null : null
   const selElModel = selModel ? designModels[selModel.index] ?? null : null
 
+  // ------------------------------------------------------------------ live twin
+  useEffect(() => { if (panel === 'twin') setTwinOn(true) }, [panel])
+  useEffect(() => { if (!twinAssets.length) { setTwinOn(false); setTwinSel(null) } }, [twinAssets])
+  const twinWorld = useCallback((a: TwinAsset) => new THREE.Vector3(...a.pos).applyMatrix4(sceneMatrix), [sceneMatrix])
+  const twinMarkers = useMemo(() => (twinOn
+    ? twinAssets.filter((a) => (a.kind !== 'storage' && a.id !== 'ZONE-1') || twinSel === a.id).map((a) => ({
+      id: a.id, pos: twinWorld(a), label: a.name.split(' (')[0], colour: STATUS_COLOUR[twinStatus[a.id] ?? 'ok'], selected: a.id === twinSel,
+    }))
+    : []), [twinOn, twinAssets, twinStatus, twinSel, twinWorld])
+  const focusTwin = useCallback((a: TwinAsset) => {
+    const box = new THREE.Box3()
+    for (const id of a.objects.slice(0, 400)) {
+      const k = sceneIndex.get(id)
+      if (k !== undefined && sceneBoxes[k]) box.union(sceneBoxes[k])
+    }
+    const p = twinWorld(a)
+    if (box.isEmpty() || box.getSize(new THREE.Vector3()).length() > 60) box.setFromCenterAndSize(p, new THREE.Vector3(8, 6, 8))
+    else box.expandByPoint(p)
+    setFlyTo((f) => ({ box: box.expandByScalar(1.5), n: (f?.n ?? 0) + 1 }))
+  }, [sceneIndex, sceneBoxes, twinWorld])
+
   // ------------------------------------------------------------------ panels
   const sceneClasses = useMemo(() => {
     const m = new Map<string, number>()
@@ -1489,6 +1532,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
 
   const KEYS: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string }[] = [
     { id: 'scan', label: 'Scan & files', show: true, icon: <path d="M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3M8 9.5 12 7.5l4 2v5l-4 2-4-2zM8 9.5l4 2 4-2M12 11.5v5" /> },
+    { id: 'twin', label: 'Live twin (operations)', show: twinAssets.length > 0, icon: <><path d="M3 12h4l3-8 4 16 3-8h4" /></>, badge: twinOn ? String(Object.values(twinStatus).filter((x) => x !== 'ok').length || '') || undefined : undefined },
     { id: 'models', label: 'Models (BIM / CAD)', show: true, icon: <><path d="M4 20V9l8-5 8 5v11" /><path d="M9 20v-6h6v6M4 20h16" /><path d="M17 3v4M15 5h4" /></>, badge: designModels.length ? String(designModels.length) : undefined },
     { id: 'display', label: 'Display', show: hasModel, icon: <path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4" /> },
     { id: 'systems', label: 'MEP systems', show: Boolean(sceneDoc?.systems?.length), icon: <path d="M3 8h8a3 3 0 0 1 3 3v8M3 13h5a2 2 0 0 1 2 2v4M14 5h7M17.5 5v6M21 11h-7" />, badge: sceneDoc?.systems?.length ? String(sceneDoc.systems.length) : undefined },
@@ -1558,7 +1602,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         voxels={voxels}
         showPoints={showPoints}
         showModel={showModel}
-        colourMode={colourMode}
+        colourMode={twinOn ? 'system' : colourMode}
         edges={edges}
         sky={sky}
         section={section}
@@ -1573,6 +1617,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         highlightMarkers={orientedHighlight.markers}
         objectBounds={objectBounds}
         onPick={onPick}
+        twinMarkers={twinMarkers}
+        onTwinMarker={(id) => { setTwinOn(true); setTwinSel(id); setPanel('twin') }}
         crop={crop}
         layoutBox={layoutBox}
         clashBox={clashBoxDrawn}
@@ -1635,7 +1681,13 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         ) : null}
       </nav>
 
-      {panel ? (
+      {twinOn || panel === 'twin' ? (
+        <TwinView assets={twinAssets} open={panel === 'twin'} onClose={() => setPanel(null)}
+          onExit={() => { setTwinOn(false); setTwinSel(null); if (panel === 'twin') setPanel(null) }}
+          onFocus={focusTwin} onStatus={setTwinStatus} selected={twinSel} onSelect={setTwinSel} />
+      ) : null}
+
+      {panel && panel !== 'twin' ? (
         <section className={`glass pop pop-${panel}`} aria-label={KEYS.find((k) => k.id === panel)?.label}>
           <header className="pop-head">
             <strong>{KEYS.find((k) => k.id === panel)?.label}</strong>

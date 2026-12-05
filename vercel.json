@@ -15,6 +15,7 @@
     { "source": "/jobs", "destination": { "service": "api" } },
     { "source": "/jobs/(.*)", "destination": { "service": "api" } },
     { "source": "/models/(.*)", "destination": { "service": "api" } },
+    { "source": "/siemens/(.*)", "destination": { "service": "api" } },
     { "source": "/(.*)", "destination": { "service": "web" } }
   ]
 }
