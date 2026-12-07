@@ -71,3 +71,69 @@ def test_suspended_blob_store_falls_back_to_this_instance(monkeypatch):
     meta = c.post(f"/jobs/{job}/upload/finish").json()
     assert meta["status"] == "uploaded" and (DATA_ROOT / job / "source.ifc").read_bytes() == data
     assert c.get("/health").json()["storage"].startswith("off: BlobStoreSuspendedError")
+
+
+def _fake_blob(monkeypatch, **funcs):
+    """Install a fake vercel.blob.sync with the given functions; the rest raise."""
+    import sys
+    import types
+
+    from app import store
+
+    class BlobStoreSuspendedError(Exception):
+        pass
+
+    class BlobNotFoundError(Exception):
+        pass
+
+    def refuse(*_a, **_k):
+        raise BlobStoreSuspendedError("Vercel Blob: Store is suspended")
+
+    fake = types.ModuleType("vercel.blob.sync")
+    for name in ("put_blob", "get_blob", "query_blobs", "delete_blob", "stream_blob", "multipart_upload_blob"):
+        setattr(fake, name, funcs.get(name, refuse))
+    fake.BlobNotFoundError = BlobNotFoundError
+    pkg, blob = types.ModuleType("vercel"), types.ModuleType("vercel.blob")
+    blob.sync = fake
+    pkg.blob = blob
+    monkeypatch.setitem(sys.modules, "vercel", pkg)
+    monkeypatch.setitem(sys.modules, "vercel.blob", blob)
+    monkeypatch.setitem(sys.modules, "vercel.blob.sync", fake)
+    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "vercel_blob_rw_test_x")
+    monkeypatch.setattr(store, "_off", None)
+    monkeypatch.setattr(store, "_checked", 0.0)
+    monkeypatch.setattr(store, "_pruned", 0.0)
+    return store
+
+
+def test_health_checks_the_store_before_saying_shared(monkeypatch):
+    """A fresh instance must not report shared storage while the store is suspended."""
+    _fake_blob(monkeypatch)
+    assert TestClient(app).get("/health").json()["storage"].startswith("off: BlobStoreSuspendedError")
+
+
+def test_unknown_job_says_why_when_storage_is_off(monkeypatch):
+    _fake_blob(monkeypatch)
+    r = TestClient(app).get("/jobs/abcdef123456")
+    assert r.status_code == 404 and "Shared job storage is off" in r.json()["detail"]
+
+
+def test_prune_deletes_only_old_jobs(monkeypatch):
+    """The shared store keeps the same TTL as local disk, so it cannot grow until its plan suspends it."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    now = datetime.now(timezone.utc)
+    listing = [
+        SimpleNamespace(pathname="jobs/oldjob000001/meta.json", uploaded_at=now - timedelta(days=5)),
+        SimpleNamespace(pathname="jobs/oldjob000001/source.ifc", uploaded_at=now - timedelta(days=4)),
+        SimpleNamespace(pathname="jobs/newjob000002/meta.json", uploaded_at=now - timedelta(days=5)),
+        SimpleNamespace(pathname="jobs/newjob000002/model.glb", uploaded_at=now - timedelta(hours=1)),
+        SimpleNamespace(pathname="jobs/runjob000003/meta.json", uploaded_at=now - timedelta(days=9)),
+    ]
+    deleted: list[str] = []
+    store = _fake_blob(monkeypatch, query_blobs=lambda **_k: iter(listing),
+                       delete_blob=lambda names: deleted.extend(names))
+    assert store.prune(72 * 3600, keep={"runjob000003"}) == ["oldjob000001"]
+    assert sorted(deleted) == ["jobs/oldjob000001/meta.json", "jobs/oldjob000001/source.ifc"]
+    assert store.prune(72 * 3600) == []  # at most once an hour per instance

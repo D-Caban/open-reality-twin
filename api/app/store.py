@@ -9,6 +9,8 @@ instances (Vercel's container runtime) need this; a single server does not, and 
 from __future__ import annotations
 
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 PREFIX = "jobs"
@@ -29,10 +31,31 @@ def enabled() -> bool:
     return bool(os.environ.get("BLOB_READ_WRITE_TOKEN")) and _off is None
 
 
+_checked = 0.0  # when this instance last saw the store answer
+CHECK_EVERY = 300.0
+
+
+def probe() -> None:
+    """Ask the store for one entry (at most every CHECK_EVERY seconds) so a fresh instance finds out that the
+    store is suspended before it reports "shared", instead of on the first upload."""
+    global _checked
+    if not enabled() or time.time() - _checked < CHECK_EVERY:
+        return
+    from vercel.blob import sync as blob
+
+    try:
+        next(iter(blob.query_blobs(prefix=PREFIX + "/", page_size=1)), None)
+        _checked = time.time()
+    except Exception as exc:  # noqa: BLE001
+        if not _dead(exc):
+            _checked = 0.0
+
+
 def status() -> str:
     """'shared', 'local' (no store configured) or why the store was switched off."""
     if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
         return "local"
+    probe()
     return f"off: {_off}" if _off else "shared"
 
 
@@ -176,3 +199,51 @@ def delete(job_id: str, rels: list[str]) -> None:
     except Exception as exc:  # noqa: BLE001
         if not _dead(exc):
             raise
+
+
+_pruned = 0.0
+PRUNE_EVERY = 3600.0
+
+
+def prune(max_age_s: float, keep: set[str] = frozenset()) -> list[str]:
+    """Delete the stored files of jobs whose newest file is older than `max_age_s` (the shared copy of the local
+    job TTL; without it the store only grows until its plan suspends it). At most once per PRUNE_EVERY per
+    instance; jobs in `keep` (running here) are left alone. Returns the job ids removed."""
+    global _pruned
+    if not enabled() or max_age_s <= 0 or time.time() - _pruned < PRUNE_EVERY:
+        return []
+    _pruned = time.time()
+    from vercel.blob import sync as blob
+
+    newest: dict[str, datetime] = {}
+    paths: dict[str, list[str]] = {}
+    try:
+        for b in blob.query_blobs(prefix=PREFIX + "/"):
+            parts = b.pathname.split("/", 2)
+            if len(parts) < 3:
+                continue
+            job_id = parts[1]
+            paths.setdefault(job_id, []).append(b.pathname)
+            at = b.uploaded_at if b.uploaded_at.tzinfo else b.uploaded_at.replace(tzinfo=timezone.utc)
+            if job_id not in newest or at > newest[job_id]:
+                newest[job_id] = at
+    except Exception as exc:  # noqa: BLE001
+        if not _dead(exc):
+            print(f"[store] could not list jobs to prune: {exc}", flush=True)
+        return []
+    cutoff = datetime.now(timezone.utc).timestamp() - max_age_s
+    old = [j for j, at in newest.items() if at.timestamp() < cutoff and j not in keep]
+    removed = []
+    for job_id in old:
+        names_ = paths[job_id]
+        try:
+            for i in range(0, len(names_), 100):
+                blob.delete_blob(names_[i:i + 100])
+            removed.append(job_id)
+        except Exception as exc:  # noqa: BLE001
+            if _dead(exc):
+                break
+            print(f"[store] could not prune job {job_id}: {exc}", flush=True)
+    if removed:
+        print(f"[store] pruned {len(removed)} jobs older than {max_age_s / 3600:g} h", flush=True)
+    return removed
