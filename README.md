@@ -1,6 +1,6 @@
 # VoxelMind
 
-**Ask any 3D model, point cloud or digital twin.** Open-source spatial AI for 3D geometry: triangles and points are
+**Ask any 3D model, point cloud or digital twin.** Runs in the browser, or as a desktop app on your own computer ([desktop/](desktop/README.md)). Open-source spatial AI for 3D geometry: triangles and points are
 turned into voxels (fast to draw, and a regular grid the spatial tools reason over), segmented into an
 **OpenUSD scene graph**, and answered about in plain language: what fits, what is in the way, how much clearance,
 how to get there.

@@ -1,0 +1,48 @@
+{
+  "name": "voxelmind-desktop",
+  "productName": "VoxelMind",
+  "version": "0.1.0",
+  "description": "VoxelMind desktop: spatial AI for 3D models, point clouds and digital twins, on your own computer",
+  "author": "VoxelMind contributors",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.4.1",
+    "electron-builder": "26.18.1"
+  },
+  "build": {
+    "appId": "io.github.dcaban.voxelmind",
+    "productName": "VoxelMind",
+    "directories": { "output": "release" },
+    "files": ["main.js", "package.json"],
+    "extraResources": [
+      { "from": "build/api/voxelmind-api", "to": "api/voxelmind-api" },
+      { "from": "../web/dist", "to": "web" }
+    ],
+    "asar": true,
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "artifactName": "VoxelMind-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "VoxelMind"
+    },
+    "linux": {
+      "target": ["dir"],
+      "category": "Graphics"
+    },
+    "mac": {
+      "target": ["dmg"],
+      "category": "public.app-category.graphics-design"
+    }
+  }
+}
