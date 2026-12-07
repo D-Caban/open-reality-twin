@@ -249,9 +249,13 @@ API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a backgrou
 | `ORT_SIEMENS_MCP` | `https://mcp.siemens.com/mcp` | Siemens product data for the live twin (`off` disables) |
 | `FAL_KEY` | — | fal API key: paid, faster photo / text to 3-D (optional; used instead of Hugging Face when set) |
 
-### Deploy (Vercel)
+### Deploy
 
-One Vercel project runs the whole app (`vercel.json` at the root, project framework *Services*):
+**Recommended: web on Vercel, API on one server with its own disk (Railway).** Step by step in
+[docs/DEPLOY.md](docs/DEPLOY.md). Running the API as several Vercel containers needs shared job storage
+(Vercel Blob, 1 GB on Hobby); with one server the jobs simply stay on its volume.
+
+The current setup: one Vercel project runs the whole app (`vercel.json` at the root, project framework *Services*):
 
 | Service | Root | What runs |
 |---|---|---|
