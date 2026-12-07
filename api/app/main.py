@@ -148,6 +148,10 @@ def _job_dir(job_id: str) -> Path:
         except Exception:  # noqa: BLE001 — storage hiccup: treat as unknown
             found = False
         if not found:
+            if store.status().startswith("off"):
+                raise HTTPException(404, f"Unknown job_id: {job_id}. Shared job storage is off ({store.status()[5:]}), "
+                                         "so this server instance cannot see a job another instance received. "
+                                         "Try again in a moment, or open the file again.")
             raise HTTPException(404, f"Unknown job_id: {job_id}")
     return path
 
@@ -207,6 +211,16 @@ def _cleanup_old_jobs() -> None:
     if JOB_TTL_H <= 0:
         return
     cutoff = time.time() - JOB_TTL_H * 3600
+    running = set()
+    for job in DATA_ROOT.iterdir():
+        try:
+            if json.loads((job / "meta.json").read_text(encoding="utf-8")).get("status") in ("running", "queued",
+                                                                                              "uploading"):
+                running.add(job.name)
+        except Exception:  # noqa: BLE001
+            continue
+    # the shared copies too (at most hourly, in the background so the request is not held up)
+    threading.Thread(target=store.prune, args=(JOB_TTL_H * 3600, running), daemon=True).start()
     for job in DATA_ROOT.iterdir():
         try:
             meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))

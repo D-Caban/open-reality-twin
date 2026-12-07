@@ -8,6 +8,21 @@ const API_BASE: string = import.meta.env.VITE_API_URL ??
     ? window.location.origin
     : 'http://127.0.0.1:8787')
 
+/**
+ * fetch for one job's URLs. When the API runs on several instances without shared job storage, a request can
+ * reach an instance that has never seen the job (404): retry a few times, since the next request may reach the
+ * one that has it, then let the caller report the API's explanation.
+ */
+async function jobFetch(url: string, init?: RequestInit): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, init)
+    if (res.status !== 404 || attempt >= 5) return res
+    const text = await res.clone().text()
+    if (!text.includes('Unknown job_id')) return res
+    await new Promise((r) => setTimeout(r, 600 * (attempt + 1)))
+  }
+}
+
 export type SegObject = {
   id: string
   kind: string
@@ -106,7 +121,7 @@ export async function uploadPly(
   for (let offset = 0; offset < file.size; offset += CHUNK) {
     const piece = file.slice(offset, Math.min(offset + CHUNK, file.size))
     for (let attempt = 0; ; attempt++) {
-      const res = await fetch(`${API_BASE}/jobs/${start.job_id}/chunk?offset=${offset}`, {
+      const res = await jobFetch(`${API_BASE}/jobs/${start.job_id}/chunk?offset=${offset}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: piece,
       })
       if (res.ok) break
@@ -115,12 +130,12 @@ export async function uploadPly(
     }
     onProgress?.(Math.min(offset + CHUNK, file.size), file.size)
   }
-  return okJson(await fetch(`${API_BASE}/jobs/${start.job_id}/upload/finish`, { method: 'POST' }))
+  return okJson(await jobFetch(`${API_BASE}/jobs/${start.job_id}/upload/finish`, { method: 'POST' }))
 }
 
 /** Upload as a point PLY the viewer can draw (the API converts E57, LAS/LAZ, meshes and splats). */
 export async function fetchPreviewPly(jobId: string): Promise<ArrayBuffer> {
-  const res = await fetch(`${API_BASE}/jobs/${jobId}/preview.ply`)
+  const res = await jobFetch(`${API_BASE}/jobs/${jobId}/preview.ply`)
   if (!res.ok) {
     let msg = await res.text()
     try { msg = JSON.parse(msg).detail ?? msg } catch { /* plain text */ }
@@ -147,7 +162,7 @@ export async function segmentJob(
   // `wait=true` keeps this request open until the job ends: on hosts that pause an instance once it has no
   // open request (Vercel), that is what keeps the work running. Progress comes from polling alongside it.
   let failed: string | null = null
-  const run = fetch(`${API_BASE}/jobs/${jobId}/segment?wait=true`, {
+  const run = jobFetch(`${API_BASE}/jobs/${jobId}/segment?wait=true`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ job_id: jobId, ...opts }),
@@ -158,8 +173,8 @@ export async function segmentJob(
   for (;;) {
     if (failed) throw new Error(failed)
     await new Promise((r) => setTimeout(r, 1500))
-    const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
-    if (!poll.ok) throw new Error(await poll.text())
+    const poll = await jobFetch(`${API_BASE}/jobs/${jobId}`)
+    if (!poll.ok) await okJson(poll)
     const meta: JobMeta = await poll.json()
     if (meta.status === 'failed') throw new Error(meta.error ?? 'Segmentation failed')
     if (meta.status === 'segmented' && meta.result) return meta.result
@@ -168,7 +183,7 @@ export async function segmentJob(
 }
 
 export async function askScene(jobId: string, question: string, history: ChatTurn[] = []): Promise<AskResult> {
-  const res = await fetch(`${API_BASE}/jobs/${jobId}/ask`, {
+  const res = await jobFetch(`${API_BASE}/jobs/${jobId}/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question, history: history.slice(-8), units: 'imperial' }),
@@ -191,7 +206,7 @@ export type Deliverables = {
 }
 
 export async function listDeliverables(jobId: string): Promise<Deliverables> {
-  const res = await fetch(`${API_BASE}/jobs/${jobId}/deliverables`)
+  const res = await jobFetch(`${API_BASE}/jobs/${jobId}/deliverables`)
   if (!res.ok) throw new Error(await res.text())
   return res.json()
 }
@@ -217,12 +232,12 @@ async function json<T>(res: Response): Promise<T> {
 
 /** Full VoxelMind scene graph (metric, Z-up scene frame) of a segmented job. */
 export async function fetchScene<T>(jobId: string, units: 'm' | 'ft' = 'm'): Promise<T> {
-  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
+  return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
 }
 
 /** Voxel model built with the scene graph. */
 export async function fetchVoxels<T>(jobId: string): Promise<T> {
-  return json<T>(await fetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
+  return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
 }
 
 /** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */
@@ -238,7 +253,7 @@ export async function importScene(scene: unknown, name: string): Promise<{ job_i
 /** The job's knowledge graph (knowledge.json), or null when the server has none. */
 export async function fetchKnowledge<T>(jobId: string): Promise<T | null> {
   try {
-    const r = await fetch(`${API_BASE}/jobs/${jobId}/knowledge.json`)
+    const r = await jobFetch(`${API_BASE}/jobs/${jobId}/knowledge.json`)
     return r.ok ? ((await r.json()) as T) : null
   } catch {
     return null
@@ -276,7 +291,7 @@ export async function convertModel(
 export async function runConvert(jobId: string, unit: string | null, onStage?: (stage: string) => void): Promise<void> {
   let failed: string | null = null
   // the open request keeps the instance working (see segmentJob); progress comes from polling
-  void fetch(`${API_BASE}/jobs/${jobId}/convert?wait=true`, {
+  void jobFetch(`${API_BASE}/jobs/${jobId}/convert?wait=true`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unit }),
   }).then(async (res) => { if (!res.ok && res.status < 500) failed = await res.text() }).catch(() => { /* the poll decides */ })
   for (;;) {
@@ -286,8 +301,8 @@ export async function runConvert(jobId: string, unit: string | null, onStage?: (
       throw new Error(msg)
     }
     await new Promise((r) => setTimeout(r, 1200))
-    const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
-    if (!poll.ok) throw new Error(await poll.text())
+    const poll = await jobFetch(`${API_BASE}/jobs/${jobId}`)
+    if (!poll.ok) await okJson(poll)
     const meta: ModelMeta = await poll.json()
     if (meta.status === 'failed') throw new Error(meta.error ?? 'Could not read the model')
     if (meta.status === 'converted') return
@@ -296,7 +311,7 @@ export async function runConvert(jobId: string, unit: string | null, onStage?: (
 }
 
 export async function fetchModel<T>(jobId: string): Promise<{ glb: ArrayBuffer; info: T }> {
-  const [g, j] = await Promise.all([fetch(`${API_BASE}/jobs/${jobId}/model.glb`), fetch(`${API_BASE}/jobs/${jobId}/model.json`)])
+  const [g, j] = await Promise.all([jobFetch(`${API_BASE}/jobs/${jobId}/model.glb`), jobFetch(`${API_BASE}/jobs/${jobId}/model.json`)])
   if (!g.ok) throw new Error(await g.text())
   return { glb: await g.arrayBuffer(), info: await okJson<T>(j) }
 }
@@ -304,13 +319,13 @@ export async function fetchModel<T>(jobId: string): Promise<{ glb: ArrayBuffer; 
 export type AttachedModel = { job_id: string; name: string; placement: Record<string, unknown> }
 
 export async function getAttached(jobId: string): Promise<AttachedModel[]> {
-  const r = await fetch(`${API_BASE}/jobs/${jobId}/models`)
+  const r = await jobFetch(`${API_BASE}/jobs/${jobId}/models`)
   if (!r.ok) return []
   return ((await r.json()) as { models: AttachedModel[] }).models ?? []
 }
 
 export async function putAttached(jobId: string, models: AttachedModel[]): Promise<void> {
-  await fetch(`${API_BASE}/jobs/${jobId}/models`, {
+  await jobFetch(`${API_BASE}/jobs/${jobId}/models`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ models }),
   })
 }
@@ -333,7 +348,7 @@ export async function generateModel(
     if (failed) throw new Error(failed)
     const poll = await fetch(`${API_BASE}/jobs/${jobId}`)
     if (poll.status === 404 && i < 20) continue // the job is being created
-    if (!poll.ok) throw new Error(await poll.text())
+    if (!poll.ok) await okJson(poll)
     const meta: { status: string; stage?: string | null; error?: string | null } = await poll.json()
     if (meta.status === 'failed') throw new Error(meta.error ?? 'Generation failed')
     if (meta.status === 'converted') return jobId
