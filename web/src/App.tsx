@@ -2558,7 +2558,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             <path d="M16 17 28 10M16 17 4 10M16 17v12" className="m-edge" />
             <path d="M16 17 22 13.5v7L16 24z" className="m-vox" />
           </svg>
-          <strong>Open Reality Twin</strong>
+          <strong>VoxelMind</strong>
         </div>
         {hasModel ? (
           <div className="crumb" title={fileName ?? undefined}>

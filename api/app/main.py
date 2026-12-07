@@ -42,7 +42,7 @@ _RUN_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ORT_MAX_RUNNING", "1
 _LOCK = threading.Lock()
 
 app = FastAPI(
-    title="Open Reality Twin API",
+    title="VoxelMind API",
     description="Upload point clouds / Gaussian PLYs, segment selectable objects, and ask questions (VoxelMind).",
     version="0.2.0",
 )

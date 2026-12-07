@@ -61,7 +61,7 @@ def main() -> None:
     # points that fell outside the cut-away model (the roof) in a pale grey
     col[hit < 0] = (214, 214, 208)
     pts = xyz[keep].astype("<f4")
-    header = (f"ply\nformat binary_little_endian 1.0\ncomment Open Reality Twin sample (seg3d synthetic warehouse)\n"
+    header = (f"ply\nformat binary_little_endian 1.0\ncomment VoxelMind sample (seg3d synthetic warehouse)\n"
               f"element vertex {len(pts)}\nproperty float x\nproperty float y\nproperty float z\n"
               "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").encode()
     rec = np.empty(len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")])

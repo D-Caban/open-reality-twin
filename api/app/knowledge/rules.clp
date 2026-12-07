@@ -1,4 +1,4 @@
-;;; Open Reality Twin: expert rules over the scan's knowledge graph (CLIPS 6.4, run with clipspy).
+;;; VoxelMind: expert rules over the scan's knowledge graph (CLIPS 6.4, run with clipspy).
 ;;; Facts come from the graph: one (element ...) per segmented object, (over ...) for an MEP element over
 ;;; something in plan with the vertical clearance between them, (in-aisle ...), and (aisle ...) with the
 ;;; lowest MEP underside over it. Each rule asserts (finding ...) facts, which go back into the knowledge

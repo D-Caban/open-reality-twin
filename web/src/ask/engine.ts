@@ -232,7 +232,7 @@ export class SceneBrain {
         const err = e as { code?: string; message?: string; text?: string }
         const code = err?.code
         if (code === 'cancelled') throw e
-        console.warn('[Open Reality Twin] Claude did not answer:', code, err?.message)
+        console.warn('[VoxelMind] Claude did not answer:', code, err?.message)
         lastError = { code: code ?? 'error', message: err?.message ?? String(e) }
         if (code && ['not_granted', 'sampling_disabled', 'not_declared', 'capability_disabled', 'capability_removed'].includes(code)) claudeOff = code
         // without page tools Claude can still answer from the view and the scene summary

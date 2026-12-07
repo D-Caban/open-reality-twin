@@ -31,7 +31,7 @@ def enabled() -> bool:
 
 def _post(body: dict, session: str | None = None) -> tuple[dict, str | None]:
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": PROTOCOL, "User-Agent": "open-reality-twin"}
+               "MCP-Protocol-Version": PROTOCOL, "User-Agent": "voxelmind"}
     if session:
         headers["Mcp-Session-Id"] = session
     req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers=headers, method="POST")
@@ -63,7 +63,7 @@ def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return hit[1]
     _, sid = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                     "params": {"protocolVersion": PROTOCOL, "capabilities": {},
-                               "clientInfo": {"name": "open-reality-twin", "version": "1"}}})
+                               "clientInfo": {"name": "voxelmind", "version": "1"}}})
     if sid:
         try:
             _post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)

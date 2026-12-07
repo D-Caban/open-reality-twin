@@ -61,7 +61,7 @@ const esc = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, '_')
  * A MuJoCo scene: the floor and walls from the envelope, fixed structure and MEP as static boxes, movable
  * things (pallets, loads, forklifts) as free bodies with their mass and friction. Z-up metres, floor at 0.
  */
-export function toMJCF(doc: SceneDoc, unit: number, attrs: (id: string) => Attrs | undefined, name = 'open reality twin'): string {
+export function toMJCF(doc: SceneDoc, unit: number, attrs: (id: string) => Attrs | undefined, name = 'voxelmind'): string {
   const env = (doc.envelope ?? {}) as { floor_z?: number; clear_height?: number; footprint?: number[] }
   const fz = Number(env.floor_z ?? 0)
   const lines: string[] = []
@@ -92,7 +92,7 @@ export function toMJCF(doc: SceneDoc, unit: number, attrs: (id: string) => Attrs
   const H = Number(env.clear_height ?? 4) * unit
   used.add('concrete')
   lines.push(`<mujoco model="${esc(name)}">`)
-  lines.push(`  <!-- Exported by Open Reality Twin. Masses are estimates (box volume x solid share x density); check before use. -->`)
+  lines.push(`  <!-- Exported by VoxelMind. Masses are estimates (box volume x solid share x density); check before use. -->`)
   lines.push(`  <compiler angle="degree"/>`)
   lines.push(`  <option gravity="0 0 -9.81" timestep="0.002"/>`)
   lines.push(`  <visual><headlight ambient="0.4 0.4 0.4"/></visual>`)

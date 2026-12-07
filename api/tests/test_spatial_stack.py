@@ -120,7 +120,7 @@ def test_ifcopenshell_writes_storey_with_racks(scene, tmp_path):
     import ifcopenshell.api as api
 
     f = api.run("project.create_file", version="IFC4")
-    proj = api.run("root.create_entity", f, ifc_class="IfcProject", name="Open Reality Twin")
+    proj = api.run("root.create_entity", f, ifc_class="IfcProject", name="VoxelMind")
     api.run("unit.assign_unit", f, units=[api.run("unit.add_conversion_based_unit", f, name="foot")])
     site = api.run("root.create_entity", f, ifc_class="IfcSite", name="Site")
     bldg = api.run("root.create_entity", f, ifc_class="IfcBuilding", name="Warehouse")

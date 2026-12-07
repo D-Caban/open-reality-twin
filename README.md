@@ -1,4 +1,4 @@
-# Open Reality Twin
+# VoxelMind
 
 **Ask any 3D model, point cloud or digital twin.** Open-source spatial AI for 3D geometry: triangles and points are
 turned into voxels (fast to draw, and a regular grid the spatial tools reason over), segmented into an
