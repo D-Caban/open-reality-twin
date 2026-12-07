@@ -5,8 +5,10 @@ name: Desktop
 
 on:
   push:
-    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+    # branches: needs a change under these paths; tags: always (paths are not checked for tag pushes)
+    branches: ["**"]
     tags: ["v*"]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
 permissions:
