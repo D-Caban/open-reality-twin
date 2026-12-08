@@ -46,7 +46,8 @@ const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location
 const BASE_DPR = LOW ? 1 : Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.75)
 const MOVING_DPR = BASE_DPR > 1.2 ? 1 : Math.max(0.6, BASE_DPR * 0.75)
 const IDLE_MS = 250
-const PREFS_KEY = 'ort.navigation.v1'
+// v2: Navisworks Select / Walk controls (older saved schemes would override them)
+const PREFS_KEY = 'ort.navigation.v2'
 
 export type ViewerProps = {
   /** navigation toolbar shown (opened from the gear key on the left rail); default shown */

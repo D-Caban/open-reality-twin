@@ -308,9 +308,22 @@ Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787` (a build served 
 
 ## Navigation
 
+The two toolbar tools follow Navisworks' **Select** and **Walk**
+([mouse wheel and middle button](https://help.autodesk.com/cloudhelp/2022/ENU/Navisworks/files/GUID-6ECFF513-A523-4D1C-8638-C87E2447F469.htm),
+[Walk](https://help.autodesk.com/cloudhelp/2023/ENU/Navisworks/files/GUID-85883DD7-E2D4-4CEC-B244-9A36B07F2465.htm)):
+
+- **Select** (`V`): click selects, Ctrl + click adds or removes, `Esc` clears; the left button never moves the view.
+  Wheel zooms toward the cursor, middle drag pans, Shift + middle drag orbits around the pivot, Shift + Ctrl + middle
+  drag sets the pivot where you release it; right drag orbits too (there is no context menu). Double-click zooms to an
+  object.
+- **Walk** (`7`): you stand on the floor at eye height (from an overview: on the ground floor, not on a rack or roof).
+  Left drag drives: push forward to walk (further = faster), pull back to reverse, sideways to turn. Middle drag (or
+  Ctrl + left drag) glides sideways and up / down, Shift faster; rising turns gravity off. The wheel tilts the view;
+  ↑ ↓ walk, ← → turn, Shift runs.
+
 | Tool | Key | Mouse |
 |---|---|---|
-| Select | `1` | click selects (Shift adds), double-click zooms to the object |
+| Select (only) | `1` | click selects (Shift or Ctrl adds), double-click zooms to the object |
 | Orbit | `2` | drag orbits the pivot: horizontal turns about the vertical axis, vertical tilts; the horizon stays level and the view stops short of the poles. Click a point (any tool: Ctrl+click) to set the pivot; *Orbit around selection* in settings |
 | Free Orbit | `3` | trackball rotation about the pivot, roll allowed; leaving it levels the horizon |
 | Pan | `4` | the grabbed point stays under the cursor, so speed follows its distance; orientation never changes |
@@ -328,13 +341,13 @@ Set `VITE_API_URL` if the API is not on `http://127.0.0.1:8787` (a build served 
 
 | | Navisworks (default) | Revizto |
 |---|---|---|
-| Left drag | the active tool | orbit around the point you pressed (a white dot marks it) |
-| Click | tool-specific (Select selects, Orbit sets the pivot) | select |
-| Middle drag | pan (Shift: orbit) | pan |
+| Left drag | Select: nothing (clicks select); other tools: the tool | orbit around the point you pressed (a white dot marks it) |
+| Click | Select selects (Ctrl adds or removes), Orbit sets the pivot | select |
+| Middle drag | pan (Shift: orbit · Shift + Ctrl: set the pivot) | pan |
 | Right drag | orbit | pan |
 | Wheel | zoom toward the cursor | zoom toward the cursor |
 | Walk / Fly: left drag | **drive**: push forward to walk (further = faster), pull back to reverse, sideways to turn | look around |
-| Walk / Fly: middle drag | push forward to rise, back to sink, sideways to sidestep (gravity turns off) | look around |
+| Walk / Fly: middle drag | glide sideways and up / down, Shift faster (rising turns gravity off) | look around |
 | Walk / Fly: wheel | tilt the view | step forward / back |
 
 The walk mouse (drive / look) and wheel (tilt / step / speed) can also be set on their own. WASD / arrows work in both.

@@ -93,8 +93,8 @@ type ToolInfo = { tool: Tool | 'fit'; name: string; key: string; help: string }
 
 /** the two ways to move: Pointer (zoom, orbit, pan) and Walk. The other tools keep their keys. */
 export const TOOLS: ToolInfo[] = [
-  { tool: 'pointer', name: 'Pointer', key: 'V', help: 'Scroll to zoom toward the cursor: the point you zoom to becomes the orbit point · drag on the model to orbit it · drag on empty space, Shift-drag or right-drag to pan · click selects · double-click zooms to an object' },
-  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · W A S D or arrows to move · left drag to walk and turn · middle drag forward to rise, back to sink, smoothly · wheel looks up and down · Esc goes back to Pointer' },
+  { tool: 'pointer', name: 'Select', key: 'V', help: 'Click selects, Ctrl + click adds or removes, Esc clears · wheel zooms toward the cursor · middle drag pans · Shift + middle drag orbits · Shift + Ctrl + middle drag sets the pivot · right drag orbits · double-click zooms to an object' },
+  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Left drag: push forward to walk, sideways to turn · middle drag (or Ctrl + left drag) glides sideways and up / down · wheel looks up and down · ↑ ↓ walk, ← → turn · Shift runs · Esc goes back to Select' },
 ]
 /** every tool, for settings and shortcuts */
 export const ALL_TOOLS: ToolInfo[] = [
@@ -105,7 +105,7 @@ export const ALL_TOOLS: ToolInfo[] = [
   { tool: 'zoom', name: 'Zoom', key: TOOL_KEYS.zoom, help: 'Drag up / down to zoom toward the point you grab · wheel zooms in every tool' },
   { tool: 'zoomWindow', name: 'Zoom Window', key: TOOL_KEYS.zoomWindow, help: 'Drag a rectangle; the view frames what is inside it' },
   { tool: 'fit', name: 'Fit to View', key: 'F', help: 'Frame the selection, or the whole model' },
-  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · left drag forward to walk, sideways to turn · W / S move, ← / → turn, A / D step sideways · middle drag rises · walls and columns stop you' },
+  { tool: 'walk', name: 'Walk', key: TOOL_KEYS.walk, help: 'Eye height above the floor · left drag forward to walk, sideways to turn · ↑ ↓ / W S move, ← → turn, A / D step sideways · middle drag glides · walls and columns stop you' },
   { tool: 'fly', name: 'Fly', key: TOOL_KEYS.fly, help: 'W / S move, ← / → turn, A / D sideways · Q / E down / up · drag to look · Shift boosts' },
   { tool: 'lookAround', name: 'Look Around', key: TOOL_KEYS.lookAround, help: 'Turn your head without moving · Backspace returns to the starting view' },
   { tool: 'lookAt', name: 'Look At', key: TOOL_KEYS.lookAt, help: 'Click a point to turn toward it; it becomes the orbit pivot' },
@@ -190,13 +190,16 @@ function Toggle({ label, checked, onChange, hint }: { label: string; checked: bo
 /** What each button does, per scheme (shown in settings). */
 export const SCHEME_HELP: Record<MouseScheme, [string, string][]> = {
   navisworks: [
-    ['Left drag', 'the active tool (Orbit, Pan, Zoom …)'],
-    ['Middle drag', 'pan · Shift + middle: orbit'],
-    ['Right drag', 'orbit'],
+    ['Click', 'select · Ctrl + click: add or remove · Esc: clear · double-click: zoom to it'],
     ['Wheel', 'zoom toward the cursor'],
+    ['Middle drag', 'pan'],
+    ['Shift + middle drag', 'orbit around the pivot'],
+    ['Shift + Ctrl + middle drag', 'set the pivot: release over a point'],
+    ['Right drag', 'orbit'],
     ['Walk: left drag', 'push forward to walk, pull back to reverse, sideways to turn'],
-    ['Walk: middle drag', 'push forward to rise, back to sink, sideways to sidestep'],
+    ['Walk: middle drag', 'glide sideways and up / down (Shift: faster) · also Ctrl + left drag'],
     ['Walk: wheel', 'tilt the view up / down'],
+    ['Walk: keys', '↑ ↓ walk · ← → turn · Shift runs'],
   ],
   revizto: [
     ['Click', 'select · double-click: zoom to it'],
@@ -326,7 +329,7 @@ export function NavHud({ ctl, tool, settings: s, measure, following, points }: H
           <button type="button" className={`chip${s.gravity ? ' on' : ''}`} onClick={() => ctl?.setSettings({ gravity: !s.gravity, freeMove: s.gravity ? s.freeMove : false })}>Gravity</button>
           <button type="button" className={`chip${s.collision ? ' on' : ''}`} onClick={() => ctl?.setSettings({ collision: !s.collision })}>Collision</button>
           <span className="nav-hud-keys">
-            {s.walkMouse === 'drive' ? 'Left drag: walk and turn · middle drag forward: rise, back: sink · right drag: look' : 'W / S move · ← / → turn · A / D sideways · drag to look · middle drag forward: rise, back: sink'}
+            {s.walkMouse === 'drive' ? 'Left drag: walk and turn · middle drag: glide · right drag: look' : 'W / S move · ← / → turn · A / D sideways · drag to look · middle drag: glide'}
             {' · '}{s.walkWheel === 'tilt' ? 'wheel tilts' : s.walkWheel === 'step' ? 'wheel steps' : 'wheel speed'} · Shift run{!s.gravity && s.freeMove ? ' · Space up · C down' : ''}
           </span>
         </>
