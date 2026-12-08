@@ -41,6 +41,7 @@ import {
   photoDataUrl,
   type ModelFormats,
   type EngineOpsDay,
+  type GpuInfo,
   type AskResult,
   type Deliverables,
   type DocumentName,
@@ -271,8 +272,21 @@ export default function App() {
   const objectListRef = useRef<HTMLUListElement>(null)
   const askInputRef = useRef<HTMLInputElement>(null)
 
+  const [gpu, setGpu] = useState<GpuInfo | null>(null)
   useEffect(() => {
-    health().then((h) => setApiOk(h.ok && h.seg3d)).catch(() => setApiOk(false))
+    let live = true
+    let timer = 0
+    const poll = (tries: number) => {
+      health().then((h) => {
+        if (!live) return
+        setApiOk(h.ok && h.seg3d)
+        setGpu(h.gpu ?? null)
+        // the engine checks for a GPU in the background when it starts
+        if (h.gpu?.backend === 'checking' && tries > 0) timer = window.setTimeout(() => poll(tries - 1), 3000)
+      }).catch(() => { if (live) setApiOk(false) })
+    }
+    poll(5)
+    return () => { live = false; window.clearTimeout(timer) }
   }, [])
 
   // ------------------------------------------------------------------ frames
@@ -2539,6 +2553,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {sec('Reasoning', null, (
           <dl className="attrs">
             {attr('Engine', apiOk ? 'seg3d API online' : brain ? 'In the browser' : 'Not ready')}
+            {apiOk && gpu && gpu.backend !== 'checking' ? attr('Compute', (
+              <span title={[gpu.library, gpu.reason, gpu.note].filter(Boolean).join(' · ')}>
+                {gpu.backend === 'cuda' ? `GPU · ${gpu.device ?? 'NVIDIA'}` : gpu.nvidia_gpu ? `CPU · ${gpu.nvidia_gpu.name} not used` : 'CPU'}
+              </span>
+            )) : null}
             {attr('Questions', canAsk ? 'Ready' : cloud ? 'Build the scene graph first' : analyzable ? 'Build a scene graph first' : designModels.length ? 'Need the spatial engine' : 'Open something first')}
             {kg ? attr('Knowledge graph', `${fmtN(kg.size)} triples`) : null}
             {clashRun ? attr('Clash tests', clashOpen.length ? `${clashOpen.length} open` : 'All passing') : null}

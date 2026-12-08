@@ -593,6 +593,31 @@ def _voxels_vxm(job: Path) -> Path:
 
 
 # ------------------------------------------------------------------ routes
+def _gpu_probe() -> None:
+    try:
+        from seg3d import accel
+
+        accel.info()  # imports CuPy and asks the driver once; can take seconds on the first call
+    except Exception:  # noqa: BLE001 - the CPU path never depends on this
+        pass
+
+
+_GPU_PROBE = threading.Thread(target=_gpu_probe, name="gpu-probe", daemon=True)
+_GPU_PROBE.start()
+
+
+def _gpu_info() -> dict[str, Any]:
+    """What the engine computes on (seg3d.accel): an NVIDIA GPU through CuPy, or the CPU, and why."""
+    if _GPU_PROBE.is_alive():
+        return {"backend": "checking"}
+    try:
+        from seg3d import accel
+
+        return accel.info()
+    except Exception as exc:  # noqa: BLE001
+        return {"backend": "cpu", "reason": str(exc)[:200]}
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     seg3d_ok, scene_ok, problems = False, False, {}
@@ -629,7 +654,7 @@ def health() -> dict[str, Any]:
     models["autodesk"] = aps.enabled()
     out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
            "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models,
-           "splat_transform": out_splats, "storage": store.status()}
+           "splat_transform": out_splats, "storage": store.status(), "gpu": _gpu_info()}
     if problems:
         out["problems"] = problems
     return out

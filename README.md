@@ -369,6 +369,25 @@ grid as a graph for GNNs) rebuilt in NumPy so it needs no C++ build or PyTorch a
   `torch_geometric.data.Data(**{k: torch.from_numpy(z[k]) for k in ("pos", "x", "y", "edge_index")})`. The 1.71 M-voxel
   IFC warehouse makes 7.8 M directed edges in about 5 s.
 
+### GPU acceleration (optional, NVIDIA CUDA-X)
+
+The engine's heavy array work, 3-D morphology, connected components and distance transforms on voxel and floor
+grids, and sorting and searching voxel keys for the training graph, runs on an NVIDIA GPU through CuPy
+(`cupyx.scipy.ndimage`, CUDA-X) when one is usable, and on NumPy / SciPy otherwise (`api/seg3d/accel.py`):
+
+- Automatic: a call goes to the GPU when CuPy finds a device and the array has at least `VOXELMIND_GPU_MIN`
+  elements (default 2 million; smaller ones are not worth the copy). Any GPU error, such as running out of memory,
+  falls back to the CPU for that call. Results are the same either way.
+- `VOXELMIND_GPU=off` keeps everything on the CPU.
+- `/health` reports `gpu`: the backend (`cuda` or `cpu`), the device, and why not (no NVIDIA GPU, CuPy not
+  installed, driver too old). The app shows it under Reasoning as **Compute**, which also says when an NVIDIA GPU is
+  present but not used.
+- Check a machine: `python -m seg3d.accel` prints what it found and times CPU against GPU.
+- To use a GPU: install the NVIDIA driver, then `pip install -e "api[gpu]"` (CuPy for CUDA 12) into the engine's
+  Python. The installed desktop app leaves CuPy out (a few hundred MB of CUDA libraries) and runs on the CPU; to
+  use the GPU there, run it from the repository (`cd desktop && npm start`) with `VOXELMIND_PYTHON` set to that
+  Python.
+
 ### Rendering performance
 
 The voxel model is drawn volumetrically (`web/src/viewer/VoxelModel.ts`): exposed faces are greedy-meshed (coplanar

@@ -16,7 +16,7 @@ from __future__ import annotations
 import base64
 
 import numpy as np
-from scipy import ndimage
+from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
 
 
 def segment_spaces(free: np.ndarray, cell: float, core: float = 0.6, min_area: float | None = None) -> np.ndarray:

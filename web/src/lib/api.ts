@@ -218,7 +218,18 @@ export function objectDownloadUrl(jobId: string, relPath: string): string {
   return `${API_BASE}/jobs/${jobId}/files/${relPath}`
 }
 
-export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean }> {
+/** What the engine computes on (seg3d.accel): an NVIDIA GPU through CuPy (CUDA-X), or the CPU and why. */
+export type GpuInfo = {
+  backend: 'cuda' | 'cpu' | 'checking'
+  device?: string | null
+  memory_gb?: number | null
+  library?: string | null
+  nvidia_gpu?: { name: string; memory_gb: number; driver: string } | null
+  reason?: string | null
+  note?: string
+}
+
+export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean; gpu?: GpuInfo }> {
   const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(5000) })
   if (!res.ok) throw new Error('API unreachable')
   return res.json()

@@ -51,7 +51,9 @@ a = Analysis(  # noqa: F821
     hiddenimports=hidden,
     runtime_hooks=[os.path.join(SPECPATH, "rthook_ifcopenshell.py")],  # noqa: F821
     # not plotly / dash: open3d.visualization imports them, and seg3d imports that
-    excludes=["tkinter", "matplotlib", "IPython", "jupyter", "notebook", "pytest", "vercel"],
+    # not CuPy either (seg3d.accel, a few hundred MB of CUDA libraries): the desktop engine runs on the CPU
+    excludes=["tkinter", "matplotlib", "IPython", "jupyter", "notebook", "pytest", "vercel",
+              "cupy", "cupyx", "cupy_backends"],
     noarchive=False,
 )
 # PyInstaller's own Open3D hook adds these back: drop them from the result too

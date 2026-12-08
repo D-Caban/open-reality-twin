@@ -39,6 +39,9 @@ knowledge = ["owlrl>=7.0", "clipspy>=1.0", "psycopg[binary]>=3.2"]
 models = ["ifcopenshell>=0.8", "ezdxf>=1.3", "gmsh>=4.12", "rhino3dm>=8.0", "trimesh>=4.0", "lxml>=5.0",
           "gradio_client>=1.3"]
 viz = ["matplotlib>=3.7"]
+# NVIDIA GPU (CUDA 12 driver): 3-D morphology, labelling, distance transforms and voxel graphs on the GPU
+# (seg3d.accel; not in `all`, which must install on any machine)
+gpu = ["cupy-cuda12x>=13"]
 dev = ["pytest>=7.0"]
 all = ["voxelmind[formats,interop,llm,knowledge,vercel,models,viz,dev]", "scikit-learn>=1.3", "pyvista>=0.43"]
 

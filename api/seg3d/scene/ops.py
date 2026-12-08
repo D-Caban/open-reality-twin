@@ -156,7 +156,7 @@ def _simplify(pts: np.ndarray, site: Site) -> np.ndarray:
 def build_site(scene: dict[str, Any], forklift_width: float = FORKLIFT_W, margin: float = MARGIN) -> Site:
     """Floor graph for a forklift, dock points at the loading doors, every rack slot and the floor node it is
     served from. scene: the metric scene graph (scene frame, Z up)."""
-    from scipy import ndimage
+    from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 

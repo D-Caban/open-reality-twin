@@ -306,7 +306,7 @@ class SceneTools:
         raise ValueError(f"unknown target {ref}")
 
     def _graph(self, clear: float):
-        from scipy import ndimage
+        from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
         from scipy.sparse import coo_matrix
 
         k = round(clear, 3)
@@ -361,7 +361,7 @@ class SceneTools:
         # objects 2 m (an object's usable floor sits further out for wider vehicles), spaces 0
         steps = lambda t: 8 if t[1] in self.doors else (4 if (t[2] is not None or t[1] in self.by_id) else 0)  # noqa: E731
         """start / goal: (mask, name, anchor). Returns (length, cells[j, i], edt) or None."""
-        from scipy import ndimage
+        from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
         from scipy.sparse.csgraph import dijkstra
 
         T, idx, G, edt, comp = self._graph(clear)

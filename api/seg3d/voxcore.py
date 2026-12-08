@@ -314,22 +314,13 @@ class VoxelIndex:
         return found[found >= 0]
 
     def edges(self, connectivity: int = 6, both_directions: bool = True) -> np.ndarray:
-        """Edge index (2, E) of the voxel adjacency graph, PyTorch Geometric layout, rows sorted."""
+        """Edge index (2, E) of the voxel adjacency graph, PyTorch Geometric layout, rows sorted (on an NVIDIA
+        GPU for big models, see seg3d.accel)."""
+        from .accel import voxel_edges
+
         offs = self.offsets(connectivity)
         half = offs[[tuple(o) > (0, 0, 0) for o in offs[:, ::-1]]]  # one of each +/- pair
-        src, dst = [], []
-        idx = np.arange(len(self.ijk), dtype=np.int64)
-        for o in half:
-            nb = self.lookup(self.ijk + o)
-            m = nb >= 0
-            src.append(idx[m])
-            dst.append(nb[m])
-        s = np.concatenate(src) if src else np.zeros(0, np.int64)
-        d = np.concatenate(dst) if dst else np.zeros(0, np.int64)
-        if both_directions:
-            s, d = np.concatenate([s, d]), np.concatenate([d, s])
-        order = np.lexsort((d, s))
-        return np.stack([s[order], d[order]])
+        return voxel_edges(self.ijk, self.dims, half, both_directions)
 
     def in_box(self, lo, hi) -> np.ndarray:
         """Indices of voxels with lo <= ijk <= hi (inclusive, per axis)."""

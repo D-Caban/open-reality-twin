@@ -270,7 +270,7 @@ def sample_model(glb: str | Path, model_json: str | Path | dict | None = None, *
 def _split_frame(p: np.ndarray, el: dict, key: str, zlo: float, add) -> None:  # noqa: ANN001
     """A portal frame / truss: its legs (vertical parts reaching the floor) are columns, the rest is overhead
     structure. Legs are found as separate footprints in the lower part of the element."""
-    from scipy import ndimage
+    from .accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
 
     zmin, zmax = float(p[:, 2].min()), float(p[:, 2].max())
     if zmax - zmin < 1.5 or zmin > zlo + 1.0:  # a beam or brace in the air: overhead structure

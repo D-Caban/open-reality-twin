@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import ndimage
+from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
 from scipy.spatial import ConvexHull
 
 from ..orient import UpAxis, detect_up_axis
