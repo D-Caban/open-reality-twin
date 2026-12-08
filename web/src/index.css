@@ -619,12 +619,24 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .route-chip button:first-of-type { background: var(--select); color: var(--select-ink); font-weight: 600; }
 .route-chip button:last-of-type { color: var(--muted); }
 
-.thread {
-  list-style: none; margin: 0; padding: 0.85rem 1rem; border-radius: 12px; max-height: 40vh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 0.9rem;
-  background: rgba(16, 21, 28, 0.9); border: 1px solid rgba(255, 255, 255, 0.09);
+.answers, .answers-min {
+  border-radius: 12px; background: rgba(16, 21, 28, 0.9); border: 1px solid rgba(255, 255, 255, 0.09);
   -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
 }
+.answers { display: flex; flex-direction: column; min-height: 0; }
+.answers-head { display: flex; align-items: center; gap: 0.4rem; padding: 0.3rem 0.35rem 0 1rem; font-size: 11.5px; color: var(--muted); }
+.answers-head > span { flex: 1; text-transform: uppercase; letter-spacing: 0.04em; }
+.answers-head .ask-icon, .answers-min .ask-icon { width: 28px; height: 28px; }
+.thread {
+  list-style: none; margin: 0; padding: 0.35rem 1rem 0.85rem; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 0.9rem;
+}
+.answers.compact .thread { max-height: 26vh; }
+.answers.full .thread { max-height: 62vh; }
+.answers-min { display: flex; align-items: center; gap: 0.25rem; height: 36px; padding: 0 0.25rem 0 0.35rem; }
+.answers-min-text { flex: 1; min-width: 0; display: flex; align-items: center; gap: 0.5rem; height: 30px; padding: 0 0.5rem; border-radius: 7px; text-align: left; font-size: 13px; color: #d9e1ea; }
+.answers-min-text:hover { background: var(--hover); }
+.answers-min-text > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .thread > li { display: grid; gap: 0.4rem; }
 .t-q { justify-self: end; margin: 0; max-width: 85%; padding: 0.4rem 0.75rem; border-radius: 10px 10px 3px 10px; background: var(--panel-2); border: 1px solid var(--line-2); font-size: 13.5px; }
 .t-a { padding-left: 0.75rem; border-left: 2px solid rgba(242, 173, 76, 0.55); }
@@ -843,7 +855,8 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
   .sel-chip { max-width: 100%; }
   .route-chip { flex: 1 0 100%; }
   .askbar { flex: 1 0 100%; height: 50px; }
-  .thread { max-height: 30vh; }
+  .answers.compact .thread { max-height: 22vh; }
+  .answers.full .thread { max-height: 50vh; }
   .twin-kpis { left: 8px; right: 104px; top: 50px; max-width: calc(100% - 112px); margin-inline: 0; }
   .twin-timeline { width: calc(100% - 16px); bottom: 8px; }
   .viewport.twin-on .askdock { bottom: 64px; }

@@ -152,6 +152,10 @@ const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean 
   'splat.spz': { label: 'Splats (SPZ)', title: 'The Gaussian splat capture compressed to SPZ (about a tenth of a 3DGS .ply), for SuperSplat, Spark and other splat viewers' },
 }
 
+/** answers panel size: one line, the latest answer, or the whole conversation */
+type AnswersView = 'min' | 'compact' | 'full'
+const ANSWERS_KEY = 'ort.answers.view'
+
 export default function App() {
   // (one screen now: the welcome is the empty workspace; kept so loaders can still mark the app open)
   const [, setMode] = useState<Mode>('app')
@@ -189,7 +193,15 @@ export default function App() {
   const [callouts, setCallouts] = useState<string[]>([])
   const [calloutOn, setCalloutOn] = useState<string | null>(null)
   const [moreOpen, setMoreOpen] = useState<number | null>(null)
-  const [threadOpen, setThreadOpen] = useState(true)
+  // answers panel: a one-line strip, the latest answer in a short panel, or the whole conversation (kept per browser)
+  const [answersView, setAnswersViewState] = useState<AnswersView>(() => {
+    try { const v = window.localStorage.getItem(ANSWERS_KEY); if (v === 'min' || v === 'compact' || v === 'full') return v } catch { /* defaults */ }
+    return 'compact'
+  })
+  const setAnswersView = useCallback((v: AnswersView) => {
+    setAnswersViewState(v)
+    try { window.localStorage.setItem(ANSWERS_KEY, v) } catch { /* not saved */ }
+  }, [])
   const [askFocus, setAskFocus] = useState(false)
   const [hitIndex, setHitIndex] = useState(-1)
   const [highlight, setHighlight] = useState<AskResult['highlight'] | null>(null)
@@ -971,13 +983,13 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   }, [unionOf])
 
   // numbered callouts over the objects an answer names; a chip in the answer flies to its object
-  const calloutsDrawn = useMemo(() => (threadOpen ? callouts : []).flatMap((id, n) => {
+  const calloutsDrawn = useMemo(() => callouts.flatMap((id, n) => {
     const k = sceneIndex.get(id)
     const b = k === undefined ? null : sceneBoxes[k]
     if (!b || b.isEmpty()) return []
     const c = b.getCenter(new THREE.Vector3())
     return [{ n: n + 1, id, p: new THREE.Vector3(c.x, b.max.y, c.z), on: calloutOn === id, box: b }]
-  }), [threadOpen, callouts, calloutOn, sceneIndex, sceneBoxes])
+  }), [callouts, calloutOn, sceneIndex, sceneBoxes])
   const focusRef = useCallback((id: string) => {
     const k = sceneIndex.get(id)
     if (k === undefined || !sceneBoxes[k]) return
@@ -989,7 +1001,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     if (!idx.length) return
     setCallouts(ids)
     setCalloutOn(null)
-    setThreadOpen(true)
     setSelected(null)
     setSelectedScene(idx)
     setFlyTo((f) => ({ box: unionOf(idx).clone().expandByScalar(1), n: (f?.n ?? 0) + 1 }))
@@ -1023,7 +1034,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       const text = q.trim()
       if (!text || asking || (!brain && !(jobId && apiOk))) return
       setAsking(true)
-      setThreadOpen(true)
+      // a new question opens a minimised panel to its short size (never to the full conversation)
+      setAnswersViewState((v) => (v === 'min' ? 'compact' : v))
       setQuestion('')
       setThread((t) => [...t, { q: text, a: null, live: '', tools: [] }])
       setCallouts([])
@@ -2710,9 +2722,43 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {/* ---------------------------------------------------------------- ask */}
         {hasModel ? (
           <div className={`askdock${askFocus ? ' focused' : ''}`}>
-            {thread.length && threadOpen ? (
+            {thread.length && answersView === 'min' ? (() => {
+              const t = thread[thread.length - 1]
+              const plain = (txt: string) => segments(txt, new Map()).map((g) => g.s).join('')
+              const line = t.a ? plain(brief(t.a.text, t.a.lead).lead) : t.live ? plain(brief(t.live).lead) : t.tools.length ? 'Measuring…' : 'Thinking…'
+              return (
+                <div className="answers-min">
+                  <button type="button" className="answers-min-text" title="Show the answer" onClick={() => setAnswersView('compact')}>
+                    {t.a ? null : <span className="reasoning" aria-hidden="true" />}
+                    <span>{line}</span>
+                  </button>
+                  <button type="button" className="ask-icon" aria-label="Expand answers" title="Show the whole conversation" onClick={() => setAnswersView('full')}>
+                    {I(<path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6" />, 15)}
+                  </button>
+                </div>
+              )
+            })() : null}
+            {thread.length && answersView !== 'min' ? (
+              <section className={`answers ${answersView}`} aria-label="Answers">
+              <div className="answers-head">
+                <span>{answersView === 'full' ? `Conversation · ${thread.length}` : thread.length > 1 ? 'Latest answer' : 'Answer'}</span>
+                {answersView === 'compact' && thread.length > 1 ? (
+                  <button type="button" className="t-btn" onClick={() => setAnswersView('full')}>{thread.length - 1} earlier</button>
+                ) : null}
+                <button type="button" className="ask-icon" aria-label={answersView === 'full' ? 'Shrink answers' : 'Expand answers'}
+                  title={answersView === 'full' ? 'Show only the latest answer' : 'Show the whole conversation'}
+                  onClick={() => setAnswersView(answersView === 'full' ? 'compact' : 'full')}>
+                  {answersView === 'full'
+                    ? I(<path d="M10 4v6H4M14 20v-6h6M4 10l6-6M20 14l-6 6" />, 15)
+                    : I(<path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6" />, 15)}
+                </button>
+                <button type="button" className="ask-icon" aria-label="Minimise answers" title="Minimise to one line" onClick={() => setAnswersView('min')}>
+                  {I(<path d="M5 12h14" />, 15)}
+                </button>
+              </div>
               <ol className="thread" aria-live="polite" ref={(el) => { if (el) el.scrollTop = el.scrollHeight }}>
                 {thread.map((t, k) => {
+                  if (answersView === 'compact' && k < thread.length - 1) return null
                   const a = t.a
                   if (!a) return (
                     <li key={k}>
@@ -2764,6 +2810,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   )
                 })}
               </ol>
+              </section>
             ) : null}
 
             {hits.length ? (
@@ -2842,8 +2889,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   </button>
                 ) : null}
                 {thread.length ? (
-                  <button type="button" className="ask-icon" aria-label={threadOpen ? 'Hide answers' : 'Show answers'} title={threadOpen ? 'Hide answers' : 'Show answers'} onClick={() => setThreadOpen((v) => !v)}>
-                    {I(<path d={threadOpen ? 'm6 9 6 6 6-6' : 'm6 15 6-6 6 6'} />, 17)}
+                  <button type="button" className="ask-icon" aria-label={answersView === 'min' ? 'Show answers' : 'Minimise answers'} title={answersView === 'min' ? 'Show answers' : 'Minimise answers to one line'} onClick={() => setAnswersView(answersView === 'min' ? 'compact' : 'min')}>
+                    {I(<path d={answersView === 'min' ? 'm6 15 6-6 6 6' : 'm6 9 6 6 6-6'} />, 17)}
                   </button>
                 ) : null}
                 {asking ? (
