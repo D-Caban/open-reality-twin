@@ -641,7 +641,9 @@ function World(props: WorldProps) {
       const floor = ctl.index?.floorBelow(p.x, p.y, p.z, 300, 0) ?? null
       tmp.set(0, 0, -1).applyQuaternion(camera.quaternion)
       const heading = (Math.round((Math.atan2(tmp.x, -tmp.z) * 180) / Math.PI) + 360) % 360
-      el.textContent = `${floor !== null ? `${ftIn(p.y - floor)} above floor · ` : ''}heading ${heading}°${moving && fps.current ? ` · ${Math.round(fps.current)} fps` : ''}${layer && moving && layer.count > layer.points.geometry.drawRange.count ? ' · LOD' : ''}`
+      // only inside the space (over a floor): eye height and heading; nothing while orbiting from outside
+      el.style.display = floor !== null ? '' : 'none'
+      el.textContent = floor !== null ? `${ftIn(p.y - floor)} above floor · heading ${heading}°` : ''
     }
   })
   return null

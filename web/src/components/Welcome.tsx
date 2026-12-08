@@ -1,7 +1,6 @@
 /**
- * The empty workspace: what the app does, shown rather than told. A small building massing is drawn as
- * a triangle mesh, rebuilt layer by layer as voxels, then answered about: the pipeline the app runs
- * on every model, scan and twin (triangles or points -> voxels -> scene graph -> spatial answers).
+ * The empty workspace: what the app does, shown rather than told. A small building massing builds up
+ * and is answered about. How a file is analyzed is the app's business: the copy speaks of results.
  */
 import { useMemo } from 'react'
 
@@ -56,7 +55,7 @@ export default function Welcome({ onOpen, onWarehouse, onSplats, onRoom, apiOk }
   const top = -4 * S - 96
   return (
     <div className="welcome">
-      <figure className="welcome-art" aria-label="A triangle mesh rebuilt as voxels, then answered about">
+      <figure className="welcome-art" aria-label="A building and an answer about it">
         <svg viewBox={`${ill.minX} ${top} ${ill.maxX - ill.minX} ${6.2 * S + 8 - top}`} role="img">
           <g className="w-tris">{ill.tris.map((d, i) => <path key={i} d={d} />)}</g>
           <g className="w-vox">
@@ -79,18 +78,13 @@ export default function Welcome({ onOpen, onWarehouse, onSplats, onRoom, apiOk }
             </g>
           </g>
         </svg>
-        <figcaption>
-          <span className="w-step s1">Triangles and points</span>
-          <span className="w-step s2">Voxels</span>
-          <span className="w-step s3">Answers</span>
-        </figcaption>
       </figure>
 
       <div className="welcome-copy">
         <h1>Ask any 3D model, point cloud or digital twin.</h1>
         <p>
-          VoxelMind turns triangles and points into voxels, builds an OpenUSD scene graph from them,
-          and answers spatial questions: what fits, what is in the way, how much clearance, how to get there.
+          Open a file and VoxelMind gets it ready on its own. Then ask what fits, what is in the way,
+          how much clearance there is, or how to get there.
         </p>
         <div className="welcome-actions">
           <button type="button" className="btn primary" onClick={onOpen}>Open a file</button>
@@ -104,7 +98,7 @@ export default function Welcome({ onOpen, onWarehouse, onSplats, onRoom, apiOk }
         <p className="welcome-more">
           Or open a <button type="button" className="link" onClick={onSplats}>splat capture</button> or
           a <button type="button" className="link" onClick={onRoom}>room scan</button>. Drop files anywhere.
-          {apiOk === false ? ' The spatial engine is offline: models are read and voxelized in the browser.' : ''}
+          {apiOk === false ? ' Working offline: files open in the browser.' : ''}
         </p>
       </div>
     </div>
