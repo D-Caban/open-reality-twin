@@ -18,8 +18,8 @@ export const FIRST_PERSON: Tool[] = ['walk', 'fly', 'lookAround']
 
 /**
  * Mouse schemes.
- * navisworks (as Navisworks' Select and Walk tools): with the Pointer the left button only selects (Ctrl adds
- *   or removes); middle drag pans, Shift + middle orbits around the pivot, Shift + Ctrl + middle sets the pivot
+ * navisworks (as Navisworks' Select and Walk tools): with the Pointer a left click selects (Ctrl adds or
+ *   removes) and a left drag pans (Shift: orbits); middle drag pans, Shift + middle orbits around the pivot, Shift + Ctrl + middle sets the pivot
  *   where it is released; the wheel zooms toward the cursor. Right drag orbits too (there is no context menu).
  *   In Walk the left button drives: push the mouse forward to walk (further = faster), sideways to turn; middle
  *   drag (or Ctrl + left drag) glides sideways and up / down, Shift faster; the wheel tilts the view.
@@ -76,6 +76,8 @@ export type NavSettings = {
   invertTurn: boolean
   /** orbit: dragging right swings the camera right (the model turns away) instead of turning the model with the hand */
   invertOrbit: boolean
+  /** walk / look, wheel tilt: wheel up looks down instead of up */
+  invertWheel: boolean
 }
 
 export const DEFAULT_SETTINGS: NavSettings = {
@@ -98,6 +100,7 @@ export const DEFAULT_SETTINGS: NavSettings = {
   ...SCHEME_DEFAULTS.navisworks,
   invertTurn: false,
   invertOrbit: false,
+  invertWheel: false,
 }
 
 /** Tool shortcuts (digits are free in every mode: WASD / QE / arrows drive walk and fly). */
@@ -660,8 +663,9 @@ export class NavigationController {
       mode = e.button === 0 && hit && !e.shiftKey ? 'orbit' : e.button === 0 || e.button === 1 || e.button === 2 ? 'pan' : 'none'
       clickSelects = e.button === 0
     } else if (t === 'pointer') {
-      // Navisworks Select: the left button only selects; the middle button navigates (below); right drag orbits
-      mode = e.button === 0 ? 'none' : e.button === 1 ? (e.shiftKey ? 'orbit' : 'pan') : e.button === 2 ? 'orbit' : 'none'
+      // Select: a left click selects, a left drag pans (Shift: orbits); middle drag pans, Shift + middle orbits
+      // (Navisworks); right drag orbits
+      mode = e.button === 0 || e.button === 1 ? (e.shiftKey ? 'orbit' : 'pan') : e.button === 2 ? 'orbit' : 'none'
       clickSelects = e.button === 0
     }
     if (!revizto && !firstPerson && e.button === 1 && e.shiftKey && (e.ctrlKey || e.metaKey)) {
@@ -837,8 +841,8 @@ export class NavigationController {
         if (this.tool === 'walk') this.setSettings({ walkSpeed: THREE.MathUtils.clamp(this.settings.walkSpeed * k, 0.2, 30) })
         else if (this.tool === 'fly') this.setSettings({ flySpeed: THREE.MathUtils.clamp(this.modelSpeed() * k, 0.2, 400) })
       } else if (wheel === 'tilt') {
-        // wheel up looks up, 3 degrees a notch
-        this.look(0, -(notches * THREE.MathUtils.degToRad(3)) / this.settings.lookSensitivity)
+        // wheel up looks up (or down, reversed), 3 degrees a notch
+        this.look(0, -(notches * (this.settings.invertWheel ? -1 : 1) * THREE.MathUtils.degToRad(3)) / this.settings.lookSensitivity)
         this.changed()
       } else {
         this.stepBy(notches * Math.max(this.settings.walkSpeed * 0.35, 0.3))
