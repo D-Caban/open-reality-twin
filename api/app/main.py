@@ -25,7 +25,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -42,7 +42,7 @@ _RUN_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ORT_MAX_RUNNING", "1
 _LOCK = threading.Lock()
 
 app = FastAPI(
-    title="Open Reality Twin API",
+    title="VoxelMind API",
     description="Upload point clouds / Gaussian PLYs, segment selectable objects, and ask questions (VoxelMind).",
     version="0.2.0",
 )
@@ -555,6 +555,10 @@ def _write_knowledge(job: Path) -> dict:
         (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         vpath.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
         scene_ft = to_imperial(scene)
+        try:  # the viewer's compact copy, made now so the first view does not wait for it
+            _voxels_vxm(job)
+        except Exception:  # noqa: BLE001 — made on request instead
+            pass
     K = build_knowledge(scene_ft, use_owlrl=_use_owlrl())
     name = (scene.get("meta") or {}).get("name", job.name)
     web = web_payload(K, name)
@@ -563,7 +567,57 @@ def _write_knowledge(job: Path) -> dict:
     return web
 
 
+def _fresh(out: Path, src: Path) -> bool:
+    return out.is_file() and out.stat().st_mtime_ns >= src.stat().st_mtime_ns
+
+
+def _write_atomic(out: Path, data: bytes) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(out)
+
+
+def _voxels_vxm(job: Path) -> Path:
+    """voxels.vxm (seg3d.voxcore): the voxel model as a sparse octree plus deflated attributes, about a
+    fifteenth of voxels.json. Remade whenever voxels.json is newer (the knowledge step rewrites it)."""
+    src = _local(job, "voxels.json")
+    if src is None:
+        raise HTTPException(409, "No voxel model for this job: run segmentation first")
+    out = job / "voxels.vxm"
+    if not _fresh(out, src):
+        from seg3d import voxcore
+
+        _write_atomic(out, voxcore.encode(json.loads(src.read_text(encoding="utf-8"))))
+    return out
+
+
 # ------------------------------------------------------------------ routes
+def _gpu_probe() -> None:
+    try:
+        from seg3d import accel
+
+        accel.info()  # imports CuPy and asks the driver once; can take seconds on the first call
+    except Exception:  # noqa: BLE001 - the CPU path never depends on this
+        pass
+
+
+_GPU_PROBE = threading.Thread(target=_gpu_probe, name="gpu-probe", daemon=True)
+_GPU_PROBE.start()
+
+
+def _gpu_info() -> dict[str, Any]:
+    """What the engine computes on (seg3d.accel): an NVIDIA GPU through CuPy, or the CPU, and why."""
+    if _GPU_PROBE.is_alive():
+        return {"backend": "checking"}
+    try:
+        from seg3d import accel
+
+        return accel.info()
+    except Exception as exc:  # noqa: BLE001
+        return {"backend": "cpu", "reason": str(exc)[:200]}
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     seg3d_ok, scene_ok, problems = False, False, {}
@@ -600,7 +654,7 @@ def health() -> dict[str, Any]:
     models["autodesk"] = aps.enabled()
     out = {"ok": True, "seg3d": seg3d_ok, "voxelmind": scene_ok,
            "claude": bool(os.environ.get("ANTHROPIC_API_KEY")), "models": models,
-           "splat_transform": out_splats, "storage": store.status()}
+           "splat_transform": out_splats, "storage": store.status(), "gpu": _gpu_info()}
     if problems:
         out["problems"] = problems
     return out
@@ -828,6 +882,103 @@ def get_voxels(job_id: str) -> FileResponse:
     if not path.exists():
         raise HTTPException(409, "No voxel model for this job: run segmentation first")
     return FileResponse(path, media_type="application/json")
+
+
+@app.get("/jobs/{job_id}/voxels.vxm")
+def get_voxels_vxm(job_id: str) -> FileResponse:
+    """The voxel model in the compact VXM format (sparse octree; see seg3d.voxcore): what the viewer loads."""
+    return FileResponse(_voxels_vxm(_job_dir(job_id)), media_type="application/octet-stream")
+
+
+@app.get("/jobs/{job_id}/voxel-graph.npz")
+def get_voxel_graph(job_id: str, connectivity: int = 6, levels: int = 0) -> FileResponse:
+    """The voxel model as a graph for GNN training, NumPy .npz in PyTorch Geometric layout: pos, x (r, g, b,
+    height), y (class), obj, ijk and edge_index (2, E). connectivity 6, 18 or 26 neighbours; levels > 0
+    merges 2**levels-voxel cubes first."""
+    if connectivity not in (6, 18, 26):
+        raise HTTPException(400, "connectivity must be 6, 18 or 26")
+    if not 0 <= levels <= 4:
+        raise HTTPException(400, "levels must be 0 to 4")
+    job = _job_dir(job_id)
+    src = _local(job, "voxels.json")
+    if src is None:
+        raise HTTPException(409, "No voxel model for this job: run segmentation first")
+    out = job / "deliverables" / f"voxel-graph-c{connectivity}-l{levels}.npz"
+    if not _fresh(out, src):
+        from seg3d import voxcore
+
+        vox = json.loads(src.read_text(encoding="utf-8"))
+        _write_atomic(out, voxcore.graph_npz(vox, connectivity, levels))
+    suffix = f"-c{connectivity}" + (f"-l{levels}" if levels else "")
+    return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-voxel-graph{suffix}.npz")
+
+
+# ------------------------------------------------------------------ operations (seg3d.scene.ops)
+_OPS_LOCK = threading.Lock()  # a site's shortest-path cache is not thread-safe
+
+
+def _ops_scene(job_id: str) -> tuple[str, int]:
+    job = _job_dir(job_id)
+    path = _local(job, "scene.json")
+    if path is None:
+        raise HTTPException(409, "No scene graph yet: run segmentation first")
+    return str(path), path.stat().st_mtime_ns
+
+
+@functools.lru_cache(maxsize=4)
+def _ops_site(scene_path: str, _mtime_ns: int):
+    from seg3d.scene import ops
+
+    site = ops.build_site(json.loads(Path(scene_path).read_text(encoding="utf-8")))
+    if not site.docks or not site.slots:
+        raise HTTPException(409, "Operations need loading doors (at least 2.4 m wide) and racks with pallet slots")
+    return site
+
+
+@functools.lru_cache(maxsize=6)
+def _ops_plan(scene_path: str, mtime_ns: int, forklifts: int | None, strategy: str) -> bytes:
+    """The day as gzipped JSON (a large building's day is a few MB of keyframes, a few hundred KB zipped)."""
+    import gzip
+
+    from seg3d.scene import ops
+
+    site = _ops_site(scene_path, mtime_ns)
+    day = ops.plan_day(site, forklifts, strategy)
+    other = ops.plan_day(site, forklifts, "baseline" if strategy == "optimized" else "optimized", keys=False)
+    body = {**day, "compare": other["kpis"], "bottlenecks": ops.bottlenecks(site, day)}
+    return gzip.compress(json.dumps(body, separators=(",", ":")).encode(), compresslevel=6)
+
+
+@app.get("/jobs/{job_id}/ops/plan")
+def ops_plan(request: Request, job_id: str, forklifts: int | None = None, strategy: str = "optimized") -> Response:
+    """A simulated day of dock operations on the job's floor, 6 am to 8 pm: trailers at the loading doors
+    (the web twin's schedule), forklift put-away and picks routed on the floor grid. Returns trucks, tasks with
+    keyframes (ms from local midnight; the twin plays them), slots filled, KPIs, the other strategy's KPIs
+    (compare) and bottlenecks. strategy: optimized (most urgent trailer, nearest open slot) or baseline."""
+    if strategy not in ("optimized", "baseline"):
+        raise HTTPException(400, "strategy must be optimized or baseline")
+    if forklifts is not None and not 1 <= forklifts <= 40:
+        raise HTTPException(400, "forklifts must be 1 to 40")
+    key = _ops_scene(job_id)
+    with _OPS_LOCK:
+        z = _ops_plan(*key, forklifts, strategy)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(z, media_type="application/json", headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    import gzip
+
+    return Response(gzip.decompress(z), media_type="application/json")
+
+
+@app.get("/jobs/{job_id}/ops/fleet")
+def ops_fleet(job_id: str, max_forklifts: int = 30) -> dict[str, Any]:
+    """Fleet sizing: optimized days for growing fleets until no pallet is late, with the KPIs of each size."""
+    from seg3d.scene import ops
+
+    if not 1 <= max_forklifts <= 60:
+        raise HTTPException(400, "max_forklifts must be 1 to 60")
+    key = _ops_scene(job_id)
+    with _OPS_LOCK:
+        return ops.fleet_size(_ops_site(*key), max_forklifts)
 
 
 class SceneImport(BaseModel):
@@ -1147,8 +1298,9 @@ def put_attached(job_id: str, body: Attached) -> dict[str, Any]:
 
 
 DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
-                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip",
-                "splat.spz": "application/octet-stream"}
+                "scene.usda": "text/plain", "scene.usdc": "application/octet-stream", "scene.graphml": "application/xml",
+                "objects.zip": "application/zip", "splat.spz": "application/octet-stream",
+                "voxel-graph.npz": "application/octet-stream"}
 
 
 def _splat_source(job: Path) -> Path | None:
@@ -1190,6 +1342,22 @@ def get_splat_spz(job_id: str) -> FileResponse:
     return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-splats.spz")
 
 
+def _design_meshes(job: Path, scene: dict) -> dict[str, Any] | None:
+    """A design model's own element meshes for the OpenUSD stage (scene graphs made from BIM elements only):
+    the stage then carries the model's real geometry instead of a box per object."""
+    if not (scene.get("meta") or {}).get("bim") or not _local(job, "model.glb") or not _local(job, "model.json"):
+        return None
+    try:
+        from seg3d.scene.omniverse import model_meshes
+
+        meshes, structure = model_meshes(job / "model.glb", json.loads((job / "model.json").read_text(encoding="utf-8")),
+                                         scene)
+        return {"meshes": meshes, "structure": structure}
+    except Exception:  # noqa: BLE001 — boxes still make a usable stage
+        (job / "usd.error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        return None
+
+
 @app.get("/jobs/{job_id}/deliverables")
 def list_deliverables(job_id: str) -> dict[str, Any]:
     """What this job can hand over: documents (made on first request) and per-object PLYs (made by the job)."""
@@ -1202,7 +1370,7 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
     docs = ["floorplan.svg", "floorplan.dxf", "report.html"]
     try:
         import pxr  # noqa: F401
-        docs.append("scene.usda")
+        docs += ["scene.usda", "scene.usdc"]
     except ImportError:
         pass
     docs.append("scene.graphml")
@@ -1210,6 +1378,8 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
         docs.append("objects.zip")
     if _splat_source(job) is not None:
         docs.append("splat.spz")
+    if (job / "voxels.json").exists() or "voxels.json" in store.names(job_id, "voxels.json"):
+        docs.append("voxel-graph.npz")
     return {"documents": docs, "objects": objects, "units": "ft"}
 
 
@@ -1221,6 +1391,8 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
     if name == "splat.spz":
         return get_splat_spz(job_id)
+    if name == "voxel-graph.npz":
+        return get_voxel_graph(job_id)
     job = _job_dir(job_id)
     if name == "objects.zip":
         if not _local(job, name):
@@ -1230,11 +1402,12 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
     if not _local(job, f"deliverables/{name}"):
         from seg3d.scene.extras import write_documents
 
+        scene = get_scene(job_id, units="m")
         with _CONVERT_LOCK:
-            made = write_documents(get_scene(job_id, units="m"), out, units="ft")
+            made = write_documents(scene, out, units="ft", usd=_design_meshes(job, scene))
         _share(job, *(f"deliverables/{m}" for m in made))
     if not (out / name).exists():
-        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda)")
+        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda and scene.usdc)")
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 

@@ -57,11 +57,17 @@ def main(argv: list[str] | None = None) -> int:
     S = json.loads((d / "scene_ft.json").read_text())
     report: dict = {}
     if a.update_scene:
+        from seg3d.voxcore import find_payload, read_payload, write_payload
+
         Sm = json.loads((d / "scene.json").read_text())
-        V = json.loads((d / "voxels.json").read_text())
+        vpath = find_payload(d)
+        if vpath is None:
+            raise SystemExit(f"No voxels.json or voxels.vxm in {d}")
+        V = read_payload(vpath)
         report["instances"] = add_loads(Sm, S, V)
-        for name, obj in (("scene.json", Sm), ("scene_ft.json", S), ("voxels.json", V)):
+        for name, obj in (("scene.json", Sm), ("scene_ft.json", S)):
             (d / name).write_text(json.dumps(obj, separators=(",", ":")), encoding="utf-8")
+        write_payload(vpath, V)
     K = build_knowledge(S, use_owlrl=a.owlrl)
     name = S.get("meta", {}).get("name", d.name)
     web = web_payload(K, name)

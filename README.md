@@ -1,6 +1,6 @@
-# Open Reality Twin
+# VoxelMind
 
-**Ask any 3D model, point cloud or digital twin.** Open-source spatial AI for 3D geometry: triangles and points are
+**Ask any 3D model, point cloud or digital twin.** Runs in the browser, or as a desktop app on your own computer ([desktop/](desktop/README.md)). Open-source spatial AI for 3D geometry: triangles and points are
 turned into voxels (fast to draw, and a regular grid the spatial tools reason over), segmented into an
 **OpenUSD scene graph**, and answered about in plain language: what fits, what is in the way, how much clearance,
 how to get there.
@@ -12,8 +12,9 @@ One screen, built around the question bar:
 - **Stage** (left): the scene as an OpenUSD prim tree, `/World` → scan, splats, `VoxelGrid` → Architecture,
   Storage, Equipment, MEP systems (by system) → prims; eye toggles on each layer; filter by id, class or system;
   label review. Exports the stage as **OpenUSD (.usda)** in the browser, SimReady style: one `Cube` prim per object
-  with `SemanticsLabelsAPI` class labels, a collider, a bound physics material, and a rigid body with an estimated
-  mass on movable things (`web/src/lib/usd.ts`); also MuJoCo and label files.
+  with `SemanticsLabelsAPI` class labels, a UsdPreviewSurface material, a collider, a bound physics material, and a
+  rigid body with an estimated mass on movable things (`web/src/lib/usd.ts`, includes edits made in the page); also
+  MuJoCo and label files. With the engine running, **Omniverse (.usdc)** is the engine's validated stage (below).
 - **Properties** (right): the selected prim in a SimReady view: prim path, Transform, Semantics (fix or confirm the
   class), Physics (material, body, mass, friction, collider), MEP, condition; with nothing selected, the stage
   itself: units and up axis, **voxelization** figures (voxels, voxel size, grid, the triangles actually drawn after
@@ -122,6 +123,26 @@ simulation in the 3-D view, on the twin's timeline (live, or replayed at 60× / 
 - KPIs: trucks at the dock, pallets moved today; the drawer adds put-away / pick counts, the next arrival and a
   CSV of the day's dock schedule. Deterministic (`web/src/viewer/OpsSim.ts`), drawn by `OpsLayer.tsx`.
 
+**Engine planner** (`api/seg3d/scene/ops.py`; a CPU take on what NVIDIA cuOpt does for vehicle routing with time
+windows). With the engine running, the twin plays the engine's plan of the day instead of the in-browser rules:
+
+- Routes are shortest paths on the scan's floor grid for a 1.2 m forklift (0.1 m margin each side), around racks,
+  columns, staged pallets and parked equipment, whichever way the aisles run. Dock doors are openings at least
+  2.4 m wide; narrower ones are personnel doors.
+- Optimized dispatch: the trailer with the least slack before it leaves goes first; put-away goes to the open slot
+  cheapest to reach from its door (drive plus lift), picks to the pallet nearest the outbound door. The drawer
+  compares it with simple rules (random trailer, random slot): pallets moved, late pallets, pallets with no stock
+  to ship or no open slot, travel per pallet, mean task time, fleet utilization. A forklift-count menu re-plans.
+- Bottlenecks: where forklifts meet (within 3 m), the busiest aisles, doors whose trailers leave short, aisles
+  narrower than 3.3 m (right-angle stacking) and racks no forklift can reach.
+- Fleet sizing: the smallest fleet with no late pallets.
+- Ask: "How many forklifts do we need?", "Where are the bottlenecks with 6 forklifts?" (`fleet_size`,
+  `ops_report` tools).
+- API: `GET /jobs/{id}/ops/plan?forklifts=&strategy=optimized|baseline` (gzipped JSON; tasks with keyframes in ms
+  from local midnight) and `GET /jobs/{id}/ops/fleet`. On the 22-door IFC distribution centre (241 trailers,
+  2,275 pallets, 6,783 slots) a day plans in about 1.5 s; the optimized plan cuts travel per pallet by
+  25-30% and needs 7 forklifts to leave no pallet late.
+
 ## Scan vs model, and generated models
 
 On each appended model's card (Models panel):
@@ -185,7 +206,7 @@ converts in about 12 s and segments in about 20 s into 30 rack rows with slot oc
 openings, the sprinkler, HVAC, electrical and lighting systems, and the clear height to the girders.
 
 API: `POST /jobs/{model}/segment {"method": "bim"}` (any `kind: "model"` job takes this path), then `GET /jobs/{model}/scene`,
-`/voxels.json`, `/knowledge.json` and `POST /jobs/{model}/ask` as for a scan.
+`/voxels.vxm` (or `/voxels.json`), `/knowledge.json` and `POST /jobs/{model}/ask` as for a scan.
 
 API: `POST /jobs/upload {"filename", "bytes", "kind": "model"}` → `PUT /jobs/{id}/chunk` → `POST /jobs/{id}/upload/finish`
 → `POST /jobs/{id}/convert {"unit": null}` (poll `GET /jobs/{id}` until `status` is `converted`) → `GET /jobs/{id}/model.glb`,
@@ -226,12 +247,23 @@ convert | voxelize`).
 Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentation is ready, `"voxelmind": true` means Q&A is ready.
 
 - **Deliverables** (Scan & files panel), all in feet and inches: floor plan as SVG or DXF (layered, units feet), an
-  HTML audit report, the OpenUSD stage (`scene.usda`, Omniverse / Isaac), the scene graph (`scene.graphml`) and every
+  HTML audit report, the OpenUSD stage (`scene.usdc` for Omniverse / Isaac Sim, `scene.usda` as text; see
+  "Omniverse stage" below), the scene graph (`scene.graphml`) and every
   object as its own PLY in the scan's coordinates (`objects.zip`; one object from the Selection panel).
   `GET /jobs/{id}/deliverables` lists them; `GET /jobs/{id}/deliverables/{floorplan.svg | floorplan.dxf | report.html |
-  scene.usda | scene.graphml | objects.zip}`; one object: `GET /jobs/{id}/files/objects/{ID}.ply`.
+  scene.usda | scene.usdc | scene.graphml | objects.zip | voxel-graph.npz}`; one object:
+  `GET /jobs/{id}/files/objects/{ID}.ply`.
+- **Omniverse stage** (`api/seg3d/scene/omniverse.py`), opened as is by Omniverse, Isaac Sim or any USD tool: Z up,
+  metres, kilograms, `defaultPrim` `/World`, the same prim paths as the Stage panel; a UsdPreviewSurface material per
+  class; `UsdSemantics` class labels (what Replicator reads for synthetic data); `UsdPhysics` scene with gravity,
+  colliders on solid prims, rigid bodies with estimated masses on movable things, physics materials (friction,
+  restitution, density); MEP relations as USD relationships. Design models keep their real element meshes (flat
+  normals, convex hulls on rigid bodies, triangle colliders on fixed ones); scans get the floor and the exterior walls,
+  cut at the doors so vehicles can drive out, plus aisles and spaces as guides. Checked with NVIDIA's USD Asset
+  Validator (`usd-validation-nvidia`, all default rules and the Physics category): the sample warehouse passes with no
+  issues, the IFC sample with no failures (warnings only for non-manifold edges in the IFC's own roof and wall solids).
 
-API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.json` (voxel model) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
+API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.vxm` (voxel model; `voxels.json` is the same model as JSON) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
 `POST /jobs/from-scene {"scene": {...}}` starts a job from an existing metric scene graph (the sample warehouse uses it, so Q&A and deliverables work without uploading a scan).
 
 | Env var | Default | Meaning |
@@ -318,6 +350,43 @@ Picking, zoom-to-cursor, zoom window and walk collision query a sparse voxel ind
 federated models (point cloud + voxel model in one index). The controller (`web/src/nav/NavigationController.ts`) is
 framework-free; three.js' OrbitControls / PointerLockControls were reviewed but not used, because neither has a pivot set by
 picking, zoom toward the cursor with a geometry stop, or walk collision.
+
+### Voxel core (file format, lookups, training graphs)
+
+`api/seg3d/voxcore.py` holds the voxel model's storage and queries, with ideas from
+[VoxelForge](https://github.com/andrewrgarcia/voxelforge) (BSD-3: per-voxel data, a sparse octree of child bit masks, the
+grid as a graph for GNNs) rebuilt in NumPy so it needs no C++ build or PyTorch and scales to millions of voxels.
+
+- **VXM files** (`voxels.vxm`): occupancy as a sparse octree (one byte per internal node), voxels in Morton order, colour
+  as a palette plus an index per voxel, class and object ids, each section deflated. The viewer loads it with
+  `web/src/lib/vxm.ts` (falls back to `voxels.json` for an older API). The IFC sample `samples/warehouse-dc.ifc` at 8 in (1.71 M
+  voxels): 27.4 MB of JSON → 1.54 MB, decoded in the browser in about 80 ms. The sample warehouse: 9.6 MB → 0.81 MB.
+- **Lookups**: `VoxelIndex` answers which voxel sits in a cell, a voxel's 6/18/26 neighbours, voxels in a box and the top
+  of each column, with sorted keys and binary search (no dense grid in memory).
+- **Training graphs**: `GET /jobs/{id}/voxel-graph.npz?connectivity=6|18|26&levels=0..4` (or the "Voxel graph" download)
+  is the voxel adjacency graph in PyTorch Geometric layout: `pos`, `x` (r, g, b, height), `y` (class), `obj`, `ijk`,
+  `edge_index`. `levels` merges 2ˡ-voxel cubes first (majority class, mean colour). Load it with
+  `torch_geometric.data.Data(**{k: torch.from_numpy(z[k]) for k in ("pos", "x", "y", "edge_index")})`. The 1.71 M-voxel
+  IFC warehouse makes 7.8 M directed edges in about 5 s.
+
+### GPU acceleration (optional, NVIDIA CUDA-X)
+
+The engine's heavy array work, 3-D morphology, connected components and distance transforms on voxel and floor
+grids, and sorting and searching voxel keys for the training graph, runs on an NVIDIA GPU through CuPy
+(`cupyx.scipy.ndimage`, CUDA-X) when one is usable, and on NumPy / SciPy otherwise (`api/seg3d/accel.py`):
+
+- Automatic: a call goes to the GPU when CuPy finds a device and the array has at least `VOXELMIND_GPU_MIN`
+  elements (default 2 million; smaller ones are not worth the copy). Any GPU error, such as running out of memory,
+  falls back to the CPU for that call. Results are the same either way.
+- `VOXELMIND_GPU=off` keeps everything on the CPU.
+- `/health` reports `gpu`: the backend (`cuda` or `cpu`), the device, and why not (no NVIDIA GPU, CuPy not
+  installed, driver too old). The app shows it under Reasoning as **Compute**, which also says when an NVIDIA GPU is
+  present but not used.
+- Check a machine: `python -m seg3d.accel` prints what it found and times CPU against GPU.
+- To use a GPU: install the NVIDIA driver, then `pip install -e "api[gpu]"` (CuPy for CUDA 12) into the engine's
+  Python. The installed desktop app leaves CuPy out (a few hundred MB of CUDA libraries) and runs on the CPU; to
+  use the GPU there, run it from the repository (`cd desktop && npm start`) with `VOXELMIND_PYTHON` set to that
+  Python.
 
 ### Rendering performance
 
@@ -430,7 +499,7 @@ Ideas taken from, with thanks (this project is not affiliated with any of them):
 
 ## Demo data
 
-- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan, knowledge
+- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model as VXM, 600k-point scan, knowledge
   graph); rebuild with `python scripts/make_warehouse_sample.py` (needs seg3d), then the knowledge build above
 - Built-in sample: `web/public/samples/demo-room.ply`
 - Design-model sample: `samples/warehouse-dc.ifc`, a 400 × 250 ft IFC4 distribution centre (dock doors, office and

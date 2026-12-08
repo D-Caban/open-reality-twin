@@ -18,3 +18,7 @@ web/dist/
 web/public/samples/warehouse_pointcloud.ply
 web/public/samples/*.symlink.ply
 *.egg-info/
+
+# desktop app: frozen engine and installers (built by .github/workflows/desktop.yml)
+desktop/build/
+desktop/release/

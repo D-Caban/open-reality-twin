@@ -89,7 +89,7 @@ export default function Welcome({ onOpen, onWarehouse, onSplats, onRoom, apiOk }
       <div className="welcome-copy">
         <h1>Ask any 3D model, point cloud or digital twin.</h1>
         <p>
-          Open Reality Twin turns triangles and points into voxels, builds an OpenUSD scene graph from them,
+          VoxelMind turns triangles and points into voxels, builds an OpenUSD scene graph from them,
           and answers spatial questions: what fits, what is in the way, how much clearance, how to get there.
         </p>
         <div className="welcome-actions">

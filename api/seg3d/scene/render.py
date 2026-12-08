@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import ndimage
+from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
 
 from .core import CLS, MEP_CODES, build_scene
 

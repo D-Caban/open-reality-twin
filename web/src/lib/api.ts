@@ -2,6 +2,9 @@
  * The API: VITE_API_URL when set; the Vite dev / preview servers talk to a local API on :8787; a build
  * served by the API itself (one app) uses its own origin.
  */
+import type { VoxelPayload } from '../viewer/VoxelModel'
+import { decodeVxm, vxmSupported } from './vxm'
+
 const devPorts = ['5173', '4173']
 const API_BASE: string = import.meta.env.VITE_API_URL ??
   (typeof window !== 'undefined' && !devPorts.includes(window.location.port) && window.location.protocol.startsWith('http')
@@ -192,7 +195,7 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   return res.json()
 }
 
-export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip' | 'splat.spz'
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.usdc' | 'scene.graphml' | 'objects.zip' | 'splat.spz' | 'voxel-graph.npz'
 
 export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
@@ -215,7 +218,18 @@ export function objectDownloadUrl(jobId: string, relPath: string): string {
   return `${API_BASE}/jobs/${jobId}/files/${relPath}`
 }
 
-export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean }> {
+/** What the engine computes on (seg3d.accel): an NVIDIA GPU through CuPy (CUDA-X), or the CPU and why. */
+export type GpuInfo = {
+  backend: 'cuda' | 'cpu' | 'checking'
+  device?: string | null
+  memory_gb?: number | null
+  library?: string | null
+  nvidia_gpu?: { name: string; memory_gb: number; driver: string } | null
+  reason?: string | null
+  note?: string
+}
+
+export async function health(): Promise<{ ok: boolean; seg3d: boolean; voxelmind?: boolean; claude?: boolean; gpu?: GpuInfo }> {
   const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(5000) })
   if (!res.ok) throw new Error('API unreachable')
   return res.json()
@@ -235,9 +249,59 @@ export async function fetchScene<T>(jobId: string, units: 'm' | 'ft' = 'm'): Pro
   return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
 }
 
-/** Voxel model built with the scene graph. */
-export async function fetchVoxels<T>(jobId: string): Promise<T> {
-  return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
+/** Voxel model built with the scene graph: the compact VXM file, or voxels.json from an API without it. */
+export async function fetchVoxels(jobId: string): Promise<VoxelPayload> {
+  return loadVoxels(`${API_BASE}/jobs/${jobId}`, jobFetch)
+}
+
+/** dir/voxels.vxm, falling back to dir/voxels.json (an older API or sample, or a browser without
+ *  DecompressionStream). */
+export async function loadVoxels(dir: string, get: (url: string) => Promise<Response> = fetch): Promise<VoxelPayload> {
+  if (vxmSupported()) {
+    const res = await get(`${dir}/voxels.vxm`)
+    if (res.ok) return decodeVxm(await res.arrayBuffer())
+    if (res.status !== 404) await json(res) // throws the API's message (e.g. 409: not segmented yet)
+  }
+  return json<VoxelPayload>(await get(`${dir}/voxels.json`))
+}
+
+/** The voxel model as a graph for GNN training (PyTorch Geometric layout, .npz). */
+export function voxelGraphUrl(jobId: string, connectivity: 6 | 18 | 26 = 6, levels = 0): string {
+  return `${API_BASE}/jobs/${jobId}/voxel-graph.npz?connectivity=${connectivity}&levels=${levels}`
+}
+
+/** KPIs of a simulated day (seg3d.scene.ops) */
+export type OpsKpis = {
+  strategy: 'optimized' | 'baseline'; forklifts: number; dock_doors: number; trucks: number
+  pallets_planned: number; pallets_moved: number; pallets_missed: number
+  missed_late: number; missed_no_stock: number; missed_no_space: number; trucks_fully_served: number
+  travel_km_empty: number; travel_km_loaded: number; travel_m_per_pallet: number; mean_task_min: number
+  utilization: number; unreachable_racks: string[]
+}
+export type OpsBottlenecks = {
+  aisle_meetings_s: { where: string; seconds: number }[]
+  busiest_aisles_s: { aisle: string; seconds: number }[]
+  doors_with_missed_pallets: { door: string; pallets_missed: number; trailers: number; kinds: string[] }[]
+  narrow_aisles: { aisle: string; effective_width_m: number; obstructions: string[] }[]
+  unreachable_racks: string[]
+  note: string
+}
+type Key = { t: number; x: number; y: number; h: number; z: number; load: boolean }
+/** The engine's day of dock operations: times in ms from local midnight, doors by scene id. */
+export type EngineOpsDay = {
+  trucks: { door_id: string; arrive: number; kind: 'inbound' | 'outbound'; pallets: number; colour: number; missed: number }[]
+  tasks: { forklift: number; kind: 'putaway' | 'pick'; slot: number; door_id: string; t0: number; t1: number; keys: Key[] }[]
+  filled: { slot: number; from: number; to: number | null }[]
+  kpis: OpsKpis
+  compare: OpsKpis
+  bottlenecks: OpsBottlenecks
+}
+
+/** A simulated day of dock operations planned by the engine on the scanned floor (routes around what the scan
+ *  found, optimized dispatch and slotting), with the simple rules' KPIs to compare. */
+export async function fetchOpsPlan(jobId: string, forklifts?: number): Promise<EngineOpsDay> {
+  const q = forklifts ? `?forklifts=${forklifts}` : ''
+  return json(await jobFetch(`${API_BASE}/jobs/${jobId}/ops/plan${q}`, { signal: AbortSignal.timeout(120_000) }))
 }
 
 /** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */

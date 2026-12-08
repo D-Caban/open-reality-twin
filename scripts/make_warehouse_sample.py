@@ -5,7 +5,7 @@
 Writes:
   scene.json     VoxelMind scene graph (metric, Z-up scene frame): objects, MEP systems, API Q&A source
   scene_ft.json  the same in feet (heights from the floor): the viewer's in-browser Q&A tools
-  voxels.json    voxel model (seg3d voxel_payload, feet) + "frame" (scene frame -> scan frame)
+  voxels.vxm     voxel model (seg3d voxel_payload, feet, sparse-octree VXM; seg3d.voxcore) + "frame"
   warehouse.ply  a thinned copy of the synthetic scan, coloured like the voxel model
   knowledge.json the knowledge graph (loads as objects, RDF triples with the OWL 2 RL closure, rule findings)
 """
@@ -39,7 +39,9 @@ def main() -> None:
     vox["frame"] = {"rotation_to_zup": scene["frame"]["rotation_to_zup"], "floor_z_m": scene["envelope"]["floor_z"]}
     (out / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
     (out / "scene_ft.json").write_text(json.dumps(to_imperial(scene), separators=(",", ":")), encoding="utf-8")
-    (out / "voxels.json").write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+    from seg3d.voxcore import write_payload
+
+    write_payload(out / "voxels.vxm", vox)  # sparse octree, about a twelfth of the JSON
 
     # point colours from the voxel model (the synthetic scan has none)
     import base64
@@ -61,7 +63,7 @@ def main() -> None:
     # points that fell outside the cut-away model (the roof) in a pale grey
     col[hit < 0] = (214, 214, 208)
     pts = xyz[keep].astype("<f4")
-    header = (f"ply\nformat binary_little_endian 1.0\ncomment Open Reality Twin sample (seg3d synthetic warehouse)\n"
+    header = (f"ply\nformat binary_little_endian 1.0\ncomment VoxelMind sample (seg3d synthetic warehouse)\n"
               f"element vertex {len(pts)}\nproperty float x\nproperty float y\nproperty float z\n"
               "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").encode()
     rec = np.empty(len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")])

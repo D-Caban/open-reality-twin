@@ -1,4 +1,4 @@
-# Open Reality Twin API: the full seg3d engine (Open3D, OpenUSD, laspy / pye57, rdflib ...) behind FastAPI, plus the
+# VoxelMind API: the full seg3d engine (Open3D, OpenUSD, laspy / pye57, rdflib ...) behind FastAPI, plus the
 # model readers for appended BIM / CAD files (IfcOpenShell, ezdxf, gmsh / OpenCASCADE, rhino3dm, assimp, svf-utils).
 # Built and run by Vercel as the `api` service (vercel.json at the repo root); works with plain Docker too.
 

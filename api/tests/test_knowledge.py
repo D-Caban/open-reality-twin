@@ -27,7 +27,10 @@ SAMPLE = Path(__file__).resolve().parents[2] / "web/public/samples/warehouse"
 
 @pytest.fixture(scope="module")
 def scenes():
-    return tuple(json.loads((SAMPLE / n).read_text()) for n in ("scene.json", "scene_ft.json", "voxels.json"))
+    from seg3d.voxcore import find_payload, read_payload
+
+    return (*(json.loads((SAMPLE / n).read_text()) for n in ("scene.json", "scene_ft.json")),
+            read_payload(find_payload(SAMPLE)))
 
 
 @pytest.fixture(scope="module")

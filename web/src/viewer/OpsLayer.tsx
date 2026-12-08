@@ -12,7 +12,7 @@ import { dayOf, forkliftPose, simFilled, TRAILER, truckPose, ROAD_Y, type OpsPla
 export type SimClock = { t: number; wall: number; rate: number }
 
 const CAB_COLOURS = ['#1f5fbf', '#c0392b', '#2e8b57', '#e67e22', '#5d6d7e', '#8e44ad']
-const TRUCK_POOL = 8
+const TRUCK_POOL = 8 // per 4 dock doors
 
 function box(w: number, d: number, h: number, mat: THREE.Material, x = 0, y = 0, z = 0): THREE.Mesh {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, d, h), mat)
@@ -123,7 +123,7 @@ export function OpsLayer({ plan, planKey, clock, toWorld, routes }: {
       g.add(light)
       doors.push({ panel, light, d })
     }
-    const trucks = Array.from({ length: TRUCK_POOL }, () => makeTruck())
+    const trucks = Array.from({ length: Math.min(48, Math.max(TRUCK_POOL, Math.ceil(plan.doors.length / 4) * TRUCK_POOL)) }, () => makeTruck())
     trucks.forEach((t) => g.add(t.group))
     const lifts = Array.from({ length: plan.forklifts }, () => makeForklift())
     lifts.forEach((l) => g.add(l.group))

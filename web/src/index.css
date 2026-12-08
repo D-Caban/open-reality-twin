@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Open Reality Twin: a spatial AI workbench for 3D geometry.
+   VoxelMind: a spatial AI workbench for 3D geometry.
 
    IDEA  the model is the work surface; the chrome is an OpenUSD-style stage (prims on the left,
          SimReady properties on the right) around one question bar.
@@ -794,6 +794,12 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .twin-pin i { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--pin); box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.22); }
 .twin-pin.sel { border-color: var(--pin); box-shadow: 0 0 0 2px var(--pin); }
 .twin-check { display: flex; align-items: center; gap: 0.35rem; font-size: 12.5px; }
+.ops-planner { display: grid; gap: 0.45rem; margin: 0.4rem 0; }
+.ops-planner-head { justify-content: space-between; align-items: flex-start; gap: 0.6rem; flex-wrap: nowrap; }
+.ops-fleet { display: flex; align-items: center; gap: 0.3rem; font-size: 12.5px; white-space: nowrap; }
+.ops-compare td:not(:first-child), .ops-compare th:not(:first-child) { text-align: right; }
+.ops-bottlenecks div { flex-direction: column; gap: 0.05rem; }
+.ops-bottlenecks dd { font-size: 12px; text-align: left; white-space: normal; }
 
 /* ================================================================ smaller screens */
 @media (max-width: 1180px) {

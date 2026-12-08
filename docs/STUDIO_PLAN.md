@@ -1,4 +1,4 @@
-# Open Reality Twin Studio: build plan
+# VoxelMind Studio: build plan
 
 One product that feels like **Autodesk Tandem** (digital twin, asset properties, systems), **Revizto** (section box,
 hover-then-select, issues, clash), **Prevu3D** (scan to segmented objects, measure, edit), **XGrids Lixel
@@ -14,7 +14,7 @@ nothing below has been started.
 |---|---|---|
 | Engine `seg3d` 0.3 | `D-Caban/Segmentation_Multi-Order-RANSAC-DBSCAN` (`main`) | Format readers (`seg3d/formats.py`: E57, LAS/LAZ, PLY incl. 3DGS, PCD, PTS/XYZ, OBJ/STL/GLB, .splat/.spz), scene graph (`seg3d/scene/core.py`: up axis, floor/ceiling/walls by RANSAC, 26-connected object instances, geometric class rules, racks/levels/slots, aisles, doors), spaces and relations (`spatial.py`), 15+ deterministic tools (`tools.py`), Claude tool loop (`ask.py`), deliverables SVG/DXF/HTML (`deliver.py`), MCP server, voxel export (`render.py`), stdlib app server `seg3d serve` (`app.py`). 54 tests pass, 2 need Open3D. |
 | VoxelMind page | `seg3d/web/index.html` + `tools.js` | Three.js r128 voxel viewer: exposed-face meshing, per-vertex AO, PCF shadows, ACES, section-cut height, click-to-pick by voxel ray march, upload/drag-drop, Ask panel (rules or Claude), imperial. Runs on the owner's Windows PC via `VoxelMind.bat`. |
-| Open Reality Twin | `D-Caban/open-reality-twin` (`main`) | FastAPI `api/app/main.py` (upload any format, background segment jobs, `/jobs/{id}/scene`, `/ask`, deliverables, preview.ply) + React/Vite/R3F web (`web/src`: PLY/Gaussian viewer, selectables, Ask panel). Web build never run since the last change: run `npm ci && npm run build` first. |
+| VoxelMind | `D-Caban/open-reality-twin` (`main`) | FastAPI `api/app/main.py` (upload any format, background segment jobs, `/jobs/{id}/scene`, `/ask`, deliverables, preview.ply) + React/Vite/R3F web (`web/src`: PLY/Gaussian viewer, selectables, Ask panel). Web build never run since the last change: run `npm ci && npm run build` first. |
 
 Known limits to fix along the way: class labels are hand rules tuned for warehouses and simple rooms; flat
 surfaces speckle on sparse scans; no MEP detection; no hover state; picking is CPU ray marching.
@@ -22,7 +22,7 @@ surfaces speckle on sparse scans; no MEP detection; no hover state; picking is C
 ## Architecture (target)
 
 ```
-seg3d (Python engine)            Open Reality Twin API (FastAPI)          Studio web (React + R3F)
+seg3d (Python engine)            VoxelMind API (FastAPI)          Studio web (React + R3F)
 formats -> scene graph -> MEP -> jobs, uploads, scene/voxels/points   ->  viewer, panels, tools
 clash/clearance -> simulation      issues store, streams, ask relay        (VoxelMind page = proving ground)
 ```
@@ -98,7 +98,7 @@ clash/clearance -> simulation      issues store, streams, ask relay        (Voxe
   for large trees.
 * Components: `StudioViewer`, `VoxelLayer` (worker meshing), `PointLayer`, `SelectionGlow`, `SectionBox`,
   `MeasureTool`, `ModelBrowser`, `PropertiesPanel`, `IssuesPanel`, `AskPanel`, `Timeline`.
-* API contract: `GET /jobs/{id}/scene.json|voxels.json|points.bin`, `POST/GET /issues`, `POST /ask`, plus the
+* API contract: `GET /jobs/{id}/scene.json|voxels.vxm|voxels.json|points.bin`, `POST/GET /issues`, `POST /ask`, plus the
   stage 1 tools as REST endpoints. Same JSON as the VoxelMind page.
 * Tests: pytest (engine, with Open3D), vitest (stores, tools), Playwright (hover glow, select, section box,
   measure, issue pin) with screenshots; `npm run build` clean; Vercel preview per PR.

@@ -98,6 +98,46 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
         return {"answer": text, "mode": "rules", "tools": tools, "results": results,
                 "trace": [{"tool": t, "ok": True} for t in tools]}
 
+    # ---- operations: the simulated day, fleet size, bottlenecks
+    if re.search(r"how many (forklifts|lift trucks)|fleet size|forklifts? (do|would|will) (we|i|you) need|"
+                 r"enough forklifts|size the fleet", s):
+        r = T.fleet_size()
+        if "error" in r:
+            return done(["fleet_size"], [r], r["error"])
+        last = r["fleet"][-1]
+        lead = (f"{r['recommended']} forklift{'s move' if r['recommended'] != 1 else ' moves'} every pallet before its "
+                f"trailer leaves (simulated day, 6 am to 8 pm, optimized dispatch; utilization "
+                f"{round(100 * last['utilization'])}%)." if r["recommended"] else
+                f"Even {last['forklifts']} forklifts leave {last['missed_late']} pallets behind.")
+        steps = ", ".join(f"{x['forklifts']}: {x['missed_late']} late" for x in r["fleet"][-4:])
+        tail = (f" Outbound trailers short of stock: {last['missed_no_stock']} pallets (they ship what was put away "
+                "that day; more forklifts cannot fix that)." if last.get("missed_no_stock") else "")
+        return done(["fleet_size"], [r], f"{lead} Pallets missed by fleet size: {steps}.{tail}")
+    if re.search(r"bottleneck|congest|traffic|missed pallets?|pallets? (are )?missed|late trailers?|dock (ops|operations)|"
+                 r"(simulate|optimi[sz]e) (the )?(day|operations|forklifts|dispatch|put-?away|picking)|throughput", s):
+        n = next((int(x) for x in nums if 1 <= x <= 40), None) if re.search(r"forklift", s) else None
+        r = T.ops_report(n)
+        if "error" in r:
+            return done(["ops_report"], [r], r["error"])
+        o, b, bn = r["optimized"], r["baseline"], r["bottlenecks"]
+        pl = lambda n, w: f"{n} {w}{'' if n == 1 else 's'}"  # noqa: E731
+        parts = [f"Simulated day with {pl(o['forklifts'], 'forklift')}, {pl(o['trucks'], 'trailer')} at "
+                 f"{pl(o['dock_doors'], 'dock door')}, {o['pallets_planned']} pallets: the optimized plan moves {o['pallets_moved']} "
+                 f"({o['pallets_missed']} missed: {o['missed_late']} late, {o['missed_no_stock']} no stock) vs "
+                 f"{b['pallets_moved']} with simple rules; {o['travel_m_per_pallet']} m per pallet vs "
+                 f"{b['travel_m_per_pallet']} m."]
+        if bn["aisle_meetings_s"]:
+            parts.append("Forklifts meet most in " + ", ".join(f"{x['where']} ({round(x['seconds'] / 60)} min)"
+                                                                for x in bn["aisle_meetings_s"][:3]) + ".")
+        if bn["doors_with_missed_pallets"]:
+            parts.append("Doors with trailers leaving short: " + ", ".join(
+                f"{d['door']} ({d['pallets_missed']})" for d in bn["doors_with_missed_pallets"][:4]) + ".")
+        if bn["narrow_aisles"]:
+            parts.append("Narrow aisles (under 3.3 m effective): " + ", ".join(
+                f"{a['aisle']} {a['effective_width_m']} m" for a in bn["narrow_aisles"][:5]) + ".")
+        if bn["unreachable_racks"]:
+            parts.append("Racks no forklift can reach: " + ", ".join(bn["unreachable_racks"][:8]) + ".")
+        return done(["ops_report"], [r], " ".join(parts))
     # ---- plan: routes
     if re.search(r"\broute\b|\bpath\b|way (from|to)|get (from|to)|go from|how (long|far) .*(from|to)", s):
         ids = [x.upper() for x in re.findall(ID, q, re.I)]

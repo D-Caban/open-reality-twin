@@ -28,7 +28,7 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy import ndimage
+from ..accel import ndimage  # SciPy, or CuPy on an NVIDIA GPU
 
 IN = 0.0254
 NPS = [(0.5, 0.840), (0.75, 1.050), (1, 1.315), (1.25, 1.660), (1.5, 1.900), (2, 2.375), (2.5, 2.875), (3, 3.5),

@@ -1,1 +1,1 @@
-"""Open Reality Twin API."""
+"""VoxelMind API."""

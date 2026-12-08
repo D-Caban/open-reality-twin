@@ -1,6 +1,6 @@
-# seg3d — the Open Reality Twin engine
+# seg3d — the VoxelMind engine
 
-Multi-order RANSAC + selectable objects + MEP + VoxelMind. This package is part of Open Reality Twin (it installs
+Multi-order RANSAC + selectable objects + MEP + VoxelMind. This package is part of VoxelMind (it installs
 with the API: `pip install -e ".[all]"` in `api/`); the app in `web/` is its interface. It also works on its own as a
 command line for point-cloud / Gaussian-splat segmentation, plus **VoxelMind** (`seg3d.scene`): a voxel scene graph
 you can ask questions about.
@@ -31,7 +31,7 @@ Python 3.10+ recommended (Open3D wheels).
 ```bash
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"   # from api/: installs the whole Open Reality Twin API with it
+pip install -e ".[dev]"   # from api/: installs the whole VoxelMind API with it
 ```
 
 ## Selectable objects (recommended for LichtFeld)
@@ -74,7 +74,7 @@ and Z-up scans both label correctly. Force it with `--up-axis y` (or `x`, `z`, `
 
 ## Any scan: formats and the voxel pipeline
 
-Upload any of these in the Open Reality Twin app, or run the same pipeline headless:
+Upload any of these in the VoxelMind app, or run the same pipeline headless:
 
 ```bash
 seg3d voxelize -i site.e57 -o out/       # same pipeline headless: out/scene.json + out/voxels.json (imperial)

@@ -6,13 +6,13 @@
 @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
 @prefix bot:  <https://w3id.org/bot#> .
 
-# Open Reality Twin ontology (OWL 2 RL profile): what a segmented 3-D scan of a building contains,
+# VoxelMind ontology (OWL 2 RL profile): what a segmented 3-D scan of a building contains,
 # how the parts relate in space, and the words people use for them (skos:altLabel), so a question about
 # "crates", "boxes" or "cartons" finds ort:Load. Units: feet, square feet, cubic feet; heights are above
 # the floor. Aligned with the W3C Building Topology Ontology (BOT) for spaces and elements.
 
 <https://d-caban.github.io/open-reality-twin/ontology> a owl:Ontology ;
-    rdfs:label "Open Reality Twin ontology" ;
+    rdfs:label "VoxelMind ontology" ;
     owl:versionInfo "1.0" ;
     rdfs:comment "Classes, spatial relations and synonyms for scan-derived digital twins of buildings (warehouses first)." .
 

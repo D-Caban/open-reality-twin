@@ -19,7 +19,9 @@ import {
   fetchPreviewPly,
   fetchScene,
   fetchVoxels,
+  loadVoxels,
   fetchKnowledge,
+  fetchOpsPlan,
   health,
   importScene,
   listDeliverables,
@@ -38,6 +40,8 @@ import {
   generateModel,
   photoDataUrl,
   type ModelFormats,
+  type EngineOpsDay,
+  type GpuInfo,
   type AskResult,
   type Deliverables,
   type DocumentName,
@@ -54,7 +58,7 @@ import Welcome from './components/Welcome'
 import { primName, primPath, stageTree } from './lib/stage'
 import { toUSDA } from './lib/usd'
 import { voxelizeCloud, type CloudVoxels } from './lib/voxelize'
-import { dayOf, opsStats, planOps, TRUCK } from './viewer/OpsSim'
+import { dayOf, opsStats, planOps, TRUCK, withEngine } from './viewer/OpsSim'
 import type { SimClock } from './viewer/OpsLayer'
 import { buildTwin, STATUS_COLOUR, type Status as TwinStatus, type TwinAsset } from './lib/twin'
 import { deviation as measureDeviation, registerModel, type Deviation, type FitResult } from './viewer/ScanFit'
@@ -137,9 +141,11 @@ const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean 
   'floorplan.svg': { label: 'Floor plan (SVG)', title: 'Opens in the browser; scale bar in feet', open: true },
   'floorplan.dxf': { label: 'DXF', title: 'Layered floor plan for CAD, units feet' },
   'report.html': { label: 'Audit report', title: 'Accessibility, spaces, racks, aisles, doors and walls in feet and inches', open: true },
-  'scene.usda': { label: 'OpenUSD', title: 'Omniverse / Isaac stage: one prim per object and MEP element' },
+  'scene.usda': { label: 'OpenUSD (text)', title: 'The engine\'s OpenUSD stage as text' },
+  'scene.usdc': { label: 'Omniverse (.usdc)', title: 'OpenUSD stage for Omniverse and Isaac Sim: metres, Z up, materials, semantics labels, colliders, rigid bodies and masses; a design model\'s real element meshes. Passes NVIDIA\'s USD Asset Validator' },
   'scene.graphml': { label: 'Scene graph', title: 'GraphML for Gephi, yEd or NetworkX' },
   'objects.zip': { label: 'All objects (PLY, ZIP)', title: "Every object's own scan points, in the scan's coordinates" },
+  'voxel-graph.npz': { label: 'Voxel graph (NPZ)', title: 'The voxel model as a graph for GNN training: pos, x, y (class), edge_index in PyTorch Geometric layout, 6-neighbour' },
   'splat.spz': { label: 'Splats (SPZ)', title: 'The Gaussian splat capture compressed to SPZ (about a tenth of a 3DGS .ply), for SuperSplat, Spark and other splat viewers' },
 }
 
@@ -252,6 +258,10 @@ export default function App() {
   const [twinSel, setTwinSel] = useState<string | null>(null)
   const [opsOn, setOpsOn] = useState(true)
   const [opsRoutes, setOpsRoutes] = useState(true)
+  // the engine's plan of the day (routes on the scanned floor, optimized dispatch), when the engine is running
+  const [opsEngine, setOpsEngine] = useState<{ job: string; fleet: number | null; day: EngineOpsDay } | null>(null)
+  const [opsFleet, setOpsFleet] = useState<number | null>(null)
+  const [opsEngineErr, setOpsEngineErr] = useState<string | null>(null)
   const twinClock = useRef<SimClock>({ t: Date.now(), wall: performance.now(), rate: 1 })
   const onTwinClock = useCallback((t: number, rate: number) => { twinClock.current = { t, wall: performance.now(), rate } }, [])
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
@@ -262,8 +272,21 @@ export default function App() {
   const objectListRef = useRef<HTMLUListElement>(null)
   const askInputRef = useRef<HTMLInputElement>(null)
 
+  const [gpu, setGpu] = useState<GpuInfo | null>(null)
   useEffect(() => {
-    health().then((h) => setApiOk(h.ok && h.seg3d)).catch(() => setApiOk(false))
+    let live = true
+    let timer = 0
+    const poll = (tries: number) => {
+      health().then((h) => {
+        if (!live) return
+        setApiOk(h.ok && h.seg3d)
+        setGpu(h.gpu ?? null)
+        // the engine checks for a GPU in the background when it starts
+        if (h.gpu?.backend === 'checking' && tries > 0) timer = window.setTimeout(() => poll(tries - 1), 3000)
+      }).catch(() => { if (live) setApiOk(false) })
+    }
+    poll(5)
+    return () => { live = false; window.clearTimeout(timer) }
   }, [])
 
   // ------------------------------------------------------------------ frames
@@ -1188,7 +1211,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         const [doc, docFt, vox, know] = await Promise.all([
           fetchScene<SceneDoc>(jobId).catch(() => null),
           fetchScene<unknown>(jobId, 'ft').catch(() => null),
-          fetchVoxels<VoxelPayload>(jobId).catch(() => null),
+          fetchVoxels(jobId).catch(() => null),
           fetchKnowledge<KnowledgeJson>(jobId),
         ])
         setSceneDoc(doc)
@@ -1218,11 +1241,12 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       }
       // the scan itself is optional (a static host that cannot serve .ply still shows the voxel model)
       const plyR = fetch(`${SAMPLE}/warehouse.ply`).then((r) => (r.ok ? r.arrayBuffer().then(loadPly) : null)).catch(() => null)
-      const [docR, ftR, voxR] = await Promise.all([get('scene.json'), get('scene_ft.json'), get('voxels.json')])
+      const [docR, ftR] = await Promise.all([get('scene.json'), get('scene_ft.json')])
+      const voxR = loadVoxels(SAMPLE).catch((e: Error) => { throw new Error(`Sample voxel model unreadable (${SAMPLE}/voxels.vxm; run scripts/make_warehouse_sample.py): ${e.message}`) })
       // the knowledge graph is optional: the model works without it
       const knowR = fetch(`${SAMPLE}/knowledge.json`).then((r) => (r.ok ? (r.json() as Promise<KnowledgeJson>) : null)).catch(() => null)
       setBusy('Meshing the voxel model…')
-      const [doc, docFt, vox, ply, know] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR.json() as Promise<VoxelPayload>, plyR, knowR])
+      const [doc, docFt, vox, ply, know] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR, plyR, knowR])
       setKg(know ? new TripleStore(know) : null)
       setCloud(ply)
       setSceneDoc(doc)
@@ -1473,9 +1497,28 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const selElModel = selModel ? designModels[selModel.index] ?? null : null
 
   // ------------------------------------------------------------------ live twin
-  const opsPlan = useMemo(() => (sceneDoc ? planOps(sceneDoc) : null), [sceneDoc])
+  useEffect(() => { setOpsEngine(null); setOpsFleet(null); setOpsEngineErr(null) }, [jobId])
+  useEffect(() => {
+    if (!twinOn || !jobId || !apiOk || !sceneDoc) return
+    if (opsEngine && opsEngine.job === jobId && opsEngine.fleet === opsFleet) return
+    let live = true
+    setOpsEngineErr(null)
+    fetchOpsPlan(jobId, opsFleet ?? undefined)
+      .then((day) => { if (live) setOpsEngine({ job: jobId, fleet: opsFleet, day }) })
+      .catch((e: Error) => { if (live) setOpsEngineErr(e.message) })
+    return () => { live = false }
+  }, [twinOn, jobId, apiOk, sceneDoc, opsFleet, opsEngine])
+  const opsBase = useMemo(() => (sceneDoc ? planOps(sceneDoc) : null), [sceneDoc])
+  const engineDayPlan = opsEngine && opsEngine.job === jobId ? opsEngine.day : null
+  const opsPlan = useMemo(() => (opsBase && engineDayPlan ? withEngine(opsBase, engineDayPlan) : opsBase), [opsBase, engineDayPlan])
   const opsKey = fileName ?? 'scene'
   const opsProps = useMemo(() => (opsPlan ? {
+    engine: opsPlan.engine ? { kpis: opsPlan.engine.kpis, compare: opsPlan.engine.compare, bottlenecks: opsPlan.engine.bottlenecks } : null,
+    engineState: (opsPlan.engine ? (opsEngine?.fleet === opsFleet ? 'ready' : 'loading')
+      : opsEngineErr ? 'error' : jobId && apiOk ? 'loading' : 'off') as 'ready' | 'loading' | 'error' | 'off',
+    engineError: opsEngineErr,
+    fleet: opsFleet ?? opsPlan.engine?.kpis.forklifts ?? opsPlan.forklifts,
+    setFleet: (n: number) => setOpsFleet(n),
     stats: (t: number) => opsStats(opsPlan, dayOf(opsPlan, t, opsKey), t),
     on: opsOn, setOn: setOpsOn, routes: opsRoutes, setRoutes: setOpsRoutes,
     schedule: (t: number) => {
@@ -1490,7 +1533,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       })
       return rows.map((r) => r.join(',')).join('\n')
     },
-  } : null), [opsPlan, opsKey, opsOn, opsRoutes])
+  } : null), [opsPlan, opsKey, opsOn, opsRoutes, opsEngine, opsFleet, opsEngineErr, jobId, apiOk])
   useEffect(() => { if (panel === 'twin') setTwinOn(true) }, [panel])
   useEffect(() => { if (!twinAssets.length) { setTwinOn(false); setTwinSel(null) } }, [twinAssets])
   const twinWorld = useCallback((a: TwinAsset) => new THREE.Vector3(...a.pos).applyMatrix4(sceneMatrix), [sceneMatrix])
@@ -1607,7 +1650,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       const [doc, docFt, vox, know] = await Promise.all([
         fetchScene<SceneDoc>(model.id).catch(() => null),
         fetchScene<unknown>(model.id, 'ft').catch(() => null),
-        fetchVoxels<VoxelPayload>(model.id).catch(() => null),
+        fetchVoxels(model.id).catch(() => null),
         fetchKnowledge<KnowledgeJson>(model.id),
       ])
       if (!doc) throw new Error('The engine segmented the model but its scene graph could not be read. Run Segment again.')
@@ -2510,6 +2553,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {sec('Reasoning', null, (
           <dl className="attrs">
             {attr('Engine', apiOk ? 'seg3d API online' : brain ? 'In the browser' : 'Not ready')}
+            {apiOk && gpu && gpu.backend !== 'checking' ? attr('Compute', (
+              <span title={[gpu.library, gpu.reason, gpu.note].filter(Boolean).join(' · ')}>
+                {gpu.backend === 'cuda' ? `GPU · ${gpu.device ?? 'NVIDIA'}` : gpu.nvidia_gpu ? `CPU · ${gpu.nvidia_gpu.name} not used` : 'CPU'}
+              </span>
+            )) : null}
             {attr('Questions', canAsk ? 'Ready' : cloud ? 'Build the scene graph first' : analyzable ? 'Build a scene graph first' : designModels.length ? 'Need the spatial engine' : 'Open something first')}
             {kg ? attr('Knowledge graph', `${fmtN(kg.size)} triples`) : null}
             {clashRun ? attr('Clash tests', clashOpen.length ? `${clashOpen.length} open` : 'All passing') : null}
@@ -2558,7 +2606,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             <path d="M16 17 28 10M16 17 4 10M16 17v12" className="m-edge" />
             <path d="M16 17 22 13.5v7L16 24z" className="m-vox" />
           </svg>
-          <strong>Open Reality Twin</strong>
+          <strong>VoxelMind</strong>
         </div>
         {hasModel ? (
           <div className="crumb" title={fileName ?? undefined}>
