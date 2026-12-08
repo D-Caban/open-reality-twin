@@ -3,7 +3,9 @@
 Jobs run in a background thread; clients poll GET /jobs/{id}. Configuration (env):
   ORT_DATA_DIR          where jobs are stored (default api/data)
   ORT_ALLOWED_ORIGINS   comma-separated CORS origins (default: local Vite dev server)
+  ORT_ALLOWED_ORIGIN_REGEX  optional regex for more origins (e.g. every Vercel preview of the web app)
   ORT_MAX_UPLOAD_MB     upload size cap (default 2048)
+  ORT_MIN_FREE_MB       refuse uploads that would leave less disk free than this (default 200)
   ORT_JOB_TTL_HOURS     delete jobs older than this (default 72; 0 keeps forever)
   ORT_MAX_RUNNING       concurrent segmentation jobs (default 1)
   ANTHROPIC_API_KEY     optional: Claude answers questions (otherwise offline rules)
@@ -37,6 +39,9 @@ MAX_UPLOAD = int(float(os.environ.get("ORT_MAX_UPLOAD_MB", "2048")) * 1024 * 102
 JOB_TTL_H = float(os.environ.get("ORT_JOB_TTL_HOURS", "72"))
 ORIGINS = [o.strip() for o in os.environ.get(
     "ORT_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173").split(",") if o.strip()]
+# e.g. ^https://open-reality-twin(-[a-z0-9]+)*-d-cabans-projects\.vercel\.app$ for every Vercel preview
+ORIGIN_REGEX = os.environ.get("ORT_ALLOWED_ORIGIN_REGEX") or None
+MIN_FREE = int(float(os.environ.get("ORT_MIN_FREE_MB", "200")) * 1024 * 1024)  # keep this much disk free
 STALE_S = float(os.environ.get("ORT_STALE_MINUTES", "15")) * 60  # no progress for this long: report it as stopped
 _RUN_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ORT_MAX_RUNNING", "1")))
 _LOCK = threading.Lock()
@@ -49,6 +54,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
+    allow_origin_regex=ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT"],
     allow_headers=["*"],
@@ -228,6 +234,17 @@ def _cleanup_old_jobs() -> None:
                 shutil.rmtree(job, ignore_errors=True)
         except Exception:  # noqa: BLE001 — cleanup is best effort
             continue
+
+
+def _check_disk(incoming: int) -> None:
+    """Refuse an upload the disk cannot hold, before any of it arrives (a single server with a small volume).
+    A job needs about three times its source: the file, its conversion and the voxel / scene outputs."""
+    need = 3 * incoming + MIN_FREE
+    if shutil.disk_usage(DATA_ROOT).free >= need:
+        return
+    raise HTTPException(507, f"The server's disk is too full for this {incoming / 1048576:.0f} MB file "
+                             f"({shutil.disk_usage(DATA_ROOT).free / 1048576:.0f} MB free). Jobs are deleted after "
+                             f"{JOB_TTL_H:g} h; try again later or with a smaller file.")
 
 
 # ------------------------------------------------------------------ pipeline
@@ -673,6 +690,7 @@ async def create_job(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(400, f"{ext} is not supported. {UNSUPPORTED[ext]}")
     if ext not in SUPPORTED:
         raise HTTPException(400, f"Upload one of: {' '.join(SUPPORTED)}")
+    _check_disk(file.size or 0)
 
     job_id = uuid.uuid4().hex[:12]
     job = DATA_ROOT / job_id
@@ -727,6 +745,7 @@ def start_upload(req: UploadStart) -> dict[str, Any]:
     ext = _check_ext(req.filename, req.kind)
     if req.bytes > MAX_UPLOAD:
         raise HTTPException(413, f"File is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
+    _check_disk(req.bytes)
     job_id = uuid.uuid4().hex[:12]
     job = DATA_ROOT / job_id
     job.mkdir(parents=True, exist_ok=True)
