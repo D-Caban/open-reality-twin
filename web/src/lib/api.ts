@@ -259,6 +259,40 @@ export function voxelGraphUrl(jobId: string, connectivity: 6 | 18 | 26 = 6, leve
   return `${API_BASE}/jobs/${jobId}/voxel-graph.npz?connectivity=${connectivity}&levels=${levels}`
 }
 
+/** KPIs of a simulated day (seg3d.scene.ops) */
+export type OpsKpis = {
+  strategy: 'optimized' | 'baseline'; forklifts: number; dock_doors: number; trucks: number
+  pallets_planned: number; pallets_moved: number; pallets_missed: number
+  missed_late: number; missed_no_stock: number; missed_no_space: number; trucks_fully_served: number
+  travel_km_empty: number; travel_km_loaded: number; travel_m_per_pallet: number; mean_task_min: number
+  utilization: number; unreachable_racks: string[]
+}
+export type OpsBottlenecks = {
+  aisle_meetings_s: { where: string; seconds: number }[]
+  busiest_aisles_s: { aisle: string; seconds: number }[]
+  doors_with_missed_pallets: { door: string; pallets_missed: number; trailers: number; kinds: string[] }[]
+  narrow_aisles: { aisle: string; effective_width_m: number; obstructions: string[] }[]
+  unreachable_racks: string[]
+  note: string
+}
+type Key = { t: number; x: number; y: number; h: number; z: number; load: boolean }
+/** The engine's day of dock operations: times in ms from local midnight, doors by scene id. */
+export type EngineOpsDay = {
+  trucks: { door_id: string; arrive: number; kind: 'inbound' | 'outbound'; pallets: number; colour: number; missed: number }[]
+  tasks: { forklift: number; kind: 'putaway' | 'pick'; slot: number; door_id: string; t0: number; t1: number; keys: Key[] }[]
+  filled: { slot: number; from: number; to: number | null }[]
+  kpis: OpsKpis
+  compare: OpsKpis
+  bottlenecks: OpsBottlenecks
+}
+
+/** A simulated day of dock operations planned by the engine on the scanned floor (routes around what the scan
+ *  found, optimized dispatch and slotting), with the simple rules' KPIs to compare. */
+export async function fetchOpsPlan(jobId: string, forklifts?: number): Promise<EngineOpsDay> {
+  const q = forklifts ? `?forklifts=${forklifts}` : ''
+  return json(await jobFetch(`${API_BASE}/jobs/${jobId}/ops/plan${q}`, { signal: AbortSignal.timeout(120_000) }))
+}
+
 /** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */
 export async function importScene(scene: unknown, name: string): Promise<{ job_id: string }> {
   return json(await fetch(`${API_BASE}/jobs/from-scene`, {

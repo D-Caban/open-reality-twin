@@ -123,6 +123,26 @@ simulation in the 3-D view, on the twin's timeline (live, or replayed at 60× / 
 - KPIs: trucks at the dock, pallets moved today; the drawer adds put-away / pick counts, the next arrival and a
   CSV of the day's dock schedule. Deterministic (`web/src/viewer/OpsSim.ts`), drawn by `OpsLayer.tsx`.
 
+**Engine planner** (`api/seg3d/scene/ops.py`; a CPU take on what NVIDIA cuOpt does for vehicle routing with time
+windows). With the engine running, the twin plays the engine's plan of the day instead of the in-browser rules:
+
+- Routes are shortest paths on the scan's floor grid for a 1.2 m forklift (0.1 m margin each side), around racks,
+  columns, staged pallets and parked equipment, whichever way the aisles run. Dock doors are openings at least
+  2.4 m wide; narrower ones are personnel doors.
+- Optimized dispatch: the trailer with the least slack before it leaves goes first; put-away goes to the open slot
+  cheapest to reach from its door (drive plus lift), picks to the pallet nearest the outbound door. The drawer
+  compares it with simple rules (random trailer, random slot): pallets moved, late pallets, pallets with no stock
+  to ship or no open slot, travel per pallet, mean task time, fleet utilization. A forklift-count menu re-plans.
+- Bottlenecks: where forklifts meet (within 3 m), the busiest aisles, doors whose trailers leave short, aisles
+  narrower than 3.3 m (right-angle stacking) and racks no forklift can reach.
+- Fleet sizing: the smallest fleet with no late pallets.
+- Ask: "How many forklifts do we need?", "Where are the bottlenecks with 6 forklifts?" (`fleet_size`,
+  `ops_report` tools).
+- API: `GET /jobs/{id}/ops/plan?forklifts=&strategy=optimized|baseline` (gzipped JSON; tasks with keyframes in ms
+  from local midnight) and `GET /jobs/{id}/ops/fleet`. On the 22-door IFC distribution centre (241 trailers,
+  2,275 pallets, 6,783 slots) a day plans in about 1.5 s; the optimized plan cuts travel per pallet by
+  25-30% and needs 7 forklifts to leave no pallet late.
+
 ## Scan vs model, and generated models
 
 On each appended model's card (Models panel):

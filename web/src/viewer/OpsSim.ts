@@ -7,6 +7,7 @@
  * Deterministic: the whole day is planned once from the scene, so the twin's timeline can replay any minute and
  * show the same trucks, forklifts and pallets. Scene frame: metres, Z up (the dock wall is the wall with the doors).
  */
+import type { EngineOpsDay } from '../lib/api'
 import type { SceneDoc } from './VoxelModel'
 
 type Door = { id: string; x: number; y: number; width: number; height: number; out: number }
@@ -24,6 +25,8 @@ export type OpsPlan = {
   forklifts: number
   /** start positions for the simulated fleet */
   homes: [number, number][]
+  /** the engine's plan for the day (seg3d.scene.ops), played instead of the in-browser rules when present */
+  engine?: EngineOpsDay
 }
 
 export type TruckTrip = { door: number; arrive: number; kind: 'inbound' | 'outbound'; pallets: number; colour: number }
@@ -57,9 +60,14 @@ function hash(n: number): number {
   return ((x ^ (x >>> 15)) >>> 0) / 4294967296
 }
 
+/** openings narrower than this are personnel doors, not dock doors (as the engine's planner) */
+export const DOCK_MIN_W = 2.4
+
 /** What the scene offers for operations: dock doors on one wall, racks with slot positions, aisles. */
 export function planOps(doc: SceneDoc): OpsPlan | null {
-  const rawDoors = (doc.doors as { id: string; center: [number, number]; width: number; height: number }[] | undefined) ?? []
+  const allDoors = (doc.doors as { id: string; center: [number, number]; width: number; height: number }[] | undefined) ?? []
+  const wide = allDoors.filter((d) => d.width >= DOCK_MIN_W)
+  const rawDoors = wide.length ? wide : allDoors
   const racks = doc.objects.filter((o) => o.class === 'rack' && (o.rack as { slots?: unknown[] } | undefined)?.slots?.length)
   const rawAisles = (doc.aisles as { id: string; x_range: [number, number]; y_range: [number, number] }[] | undefined) ?? []
   if (!rawDoors.length || !racks.length || !rawAisles.length) return null
@@ -278,16 +286,53 @@ export function opsStats(p: OpsPlan, day: DayPlan, t: number): OpsStats {
   }
 }
 
+/** The plan with the engine's day: its fleet, each forklift starting where its first task does. */
+export function withEngine(p: OpsPlan, eng: EngineOpsDay): OpsPlan {
+  const n = eng.kpis.forklifts
+  const homes = Array.from({ length: n }, (_, f) => {
+    const k = eng.tasks.find((x) => x.forklift === f)?.keys[0]
+    return (k ? [k.x, k.y] : p.homes[f % p.homes.length]) as [number, number]
+  })
+  return { ...p, forklifts: n, homes, engine: eng }
+}
+
+/** The engine's day (ms from midnight, doors by id) on the local day starting at day0. */
+export function engineDay(p: OpsPlan, eng: EngineOpsDay, day0: number): DayPlan {
+  const door = new Map(p.doors.map((d, i) => [d.id, i]))
+  return {
+    day0,
+    trucks: eng.trucks.filter((tr) => door.has(tr.door_id)).map((tr) => ({
+      door: door.get(tr.door_id)!, arrive: day0 + tr.arrive, kind: tr.kind, pallets: tr.pallets, colour: tr.colour })),
+    tasks: eng.tasks.map((x) => ({
+      forklift: x.forklift, kind: x.kind, slot: x.slot, door: door.get(x.door_id) ?? -1, t0: day0 + x.t0, t1: day0 + x.t1,
+      keys: x.keys.map((k) => ({ ...k, t: day0 + k.t })) })),
+    filled: eng.filled.map((f) => ({ slot: f.slot, from: day0 + f.from, to: f.to === null ? Infinity : day0 + f.to })),
+  }
+}
+
 const dayCache = new Map<string, DayPlan>()
-/** the plan for the local day containing t (cached) */
+const engineCache = new WeakMap<EngineOpsDay, Map<number, DayPlan>>()
+/** the plan for the local day containing t (cached): the engine's when the plan has one */
 export function dayOf(p: OpsPlan, t: number, key: string): DayPlan {
   const d = new Date(t)
   d.setHours(0, 0, 0, 0)
-  const k = `${key}|${d.getTime()}`
+  const day0 = d.getTime()
+  if (p.engine) {
+    let m = engineCache.get(p.engine)
+    if (!m) engineCache.set(p.engine, (m = new Map()))
+    let plan = m.get(day0)
+    if (!plan) {
+      if (m.size > 3) m.clear()
+      plan = engineDay(p, p.engine, day0)
+      m.set(day0, plan)
+    }
+    return plan
+  }
+  const k = `${key}|${day0}`
   let plan = dayCache.get(k)
   if (!plan) {
     if (dayCache.size > 6) dayCache.clear()
-    plan = planDay(p, d.getTime())
+    plan = planDay(p, day0)
     dayCache.set(k, plan)
   }
   return plan

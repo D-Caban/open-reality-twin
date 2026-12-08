@@ -506,6 +506,45 @@ SceneTools.get_system = get_system
 SceneTools.lowest_overhead = lowest_overhead
 
 
+# ---- operations: a day of trailers and forklifts on this floor (seg3d.scene.ops)
+def _ops_site(self):
+    from . import ops
+
+    if getattr(self, "_site", None) is None:
+        self._site = ops.build_site(self.S)
+    return self._site
+
+
+def ops_report(self, forklifts: int | None = None) -> dict:
+    from . import ops
+
+    site = _ops_site(self)
+    n = None if forklifts in (None, "", 0) else max(1, min(40, int(forklifts)))
+    r = ops.report(self.S, n, site)
+    if "error" in r:
+        return r
+    o, b = r["optimized"], r["baseline"]
+    r["improvement"] = {
+        "pallets_missed": b["pallets_missed"] - o["pallets_missed"],
+        "travel_m_per_pallet_pct": round(100 * (1 - o["travel_m_per_pallet"] / b["travel_m_per_pallet"]), 1)
+        if b["travel_m_per_pallet"] else 0.0,
+        "mean_task_min_pct": round(100 * (1 - o["mean_task_min"] / b["mean_task_min"]), 1) if b["mean_task_min"] else 0.0}
+    return r
+
+
+def fleet_size(self, max_forklifts: int = 30) -> dict:
+    from . import ops
+
+    site = _ops_site(self)
+    if not site.docks or not site.slots:
+        return {"error": "operations need loading doors (at least 2.4 m wide) and racks with pallet slots"}
+    return ops.fleet_size(site, max(1, min(60, int(max_forklifts or 30))))
+
+
+SceneTools.ops_report = ops_report
+SceneTools.fleet_size = fleet_size
+
+
 def _schema(props: dict | None = None, req: list[str] | None = None) -> dict:
     return {"type": "object", "properties": props or {}, "required": req or []}
 
@@ -533,6 +572,8 @@ TOOL_DEFS: list[tuple[str, str, dict]] = [
     ("get_system", "One MEP system by id (FP1, HS1, HR1, EL1, LT1, PL1) with every element: size, length, bottom elevation.", _schema({"id": _S}, ["id"])),
     ("lowest_overhead", "Lowest MEP underside over a floor rectangle x0, y0, x1, y1 or over an aisle id (A2), with the element that sets it (forklift mast / headroom checks).", _schema({"x0": _N, "y0": _N, "x1": _N, "y1": _N, "aisle": _S})),
     ("plan_route", "Shortest floor route between two targets (object, door or space id, or [x, y]) for a given width; returns length, time, narrowest point, spaces and aisles crossed, and the path. If blocked, the widest vehicle that fits.", _schema({"start": {}, "goal": {}, "vehicle_width": _N, "safety_margin": _N, "speed_mps": _N}, ["start", "goal"])),
+    ("ops_report", "Simulate a day of dock operations (trailers at the loading doors, 6 am to 8 pm; forklifts doing put-away and picks on the real floor): the optimized plan (most urgent trailer first, nearest open slot) against simple rules, with KPIs (pallets moved / missed by cause, travel per pallet, task time, utilization) and bottlenecks (aisles where forklifts meet, busiest aisles, doors with missed pallets, narrow aisles, unreachable racks). Optional forklifts (default 2 to 4).", _schema({"forklifts": _N})),
+    ("fleet_size", "How many forklifts the day needs: optimized days for growing fleets until no pallet is left when its trailer leaves, with the KPIs of each size.", _schema({"max_forklifts": _N})),
 ]
 
 

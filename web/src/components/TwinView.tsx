@@ -6,7 +6,8 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { createPortal } from 'react-dom'
-import { siemensDatasheet, type SiemensDatasheet } from '../lib/api'
+import { siemensDatasheet, type OpsBottlenecks, type OpsKpis, type SiemensDatasheet } from '../lib/api'
+import { feet, ftIn } from '../lib/units'
 import type { OpsStats } from '../viewer/OpsSim'
 import {
   DAY, events, fmt, history, kpis, KIND_LABEL, readAsset, STATUS_COLOUR,
@@ -35,7 +36,78 @@ type Props = {
     routes: boolean
     setRoutes: (v: boolean) => void
     schedule: (t: number) => string
+    /** the engine's plan: optimized KPIs, the simple rules' KPIs, bottlenecks (null: the in-browser rules) */
+    engine: { kpis: OpsKpis; compare: OpsKpis; bottlenecks: OpsBottlenecks } | null
+    engineState: 'ready' | 'loading' | 'error' | 'off'
+    engineError: string | null
+    fleet: number
+    setFleet: (n: number) => void
   } | null
+}
+
+const FLEETS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20]
+
+/** The engine's simulated day: optimized against the simple rules, and where the day loses time. */
+function OpsPlanner({ ops }: { ops: NonNullable<Props['ops']> }) {
+  const e = ops.engine
+  const fleets = FLEETS.includes(ops.fleet) ? FLEETS : [...FLEETS, ops.fleet].sort((a, b) => a - b)
+  const pct = (x: number) => `${Math.round(x * 100)}%`
+  return (
+    <div className="ops-planner">
+      <div className="row ops-planner-head">
+        <span className="muted-note">
+          {ops.engineState === 'ready' ? 'Planned by the engine: routes on the scanned floor, most urgent trailer first, nearest open slot.'
+            : ops.engineState === 'loading' ? 'Planning the day on the scanned floor…'
+            : ops.engineState === 'error' ? `In-browser rules (the engine could not plan: ${ops.engineError ?? 'error'}).`
+            : 'In-browser rules. Start the engine for routes on the scanned floor and optimized dispatch.'}
+        </span>
+        {ops.engineState !== 'off' ? (
+          <label className="ops-fleet">Forklifts{' '}
+            <select value={ops.fleet} aria-label="Forklifts" onChange={(ev) => ops.setFleet(Number(ev.target.value))}>
+              {fleets.map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+        ) : null}
+      </div>
+      {e ? (
+        <>
+          <table className="kg-table ops-compare">
+            <thead><tr><th /><th>Optimized</th><th>Simple rules</th></tr></thead>
+            <tbody>
+              <tr><td>Pallets moved</td><td>{e.kpis.pallets_moved} / {e.kpis.pallets_planned}</td><td>{e.compare.pallets_moved}</td></tr>
+              <tr><td title="trailers that left before these were moved">Late pallets</td><td>{e.kpis.missed_late}</td><td>{e.compare.missed_late}</td></tr>
+              {e.kpis.missed_no_stock || e.compare.missed_no_stock ? (
+                <tr><td title="outbound trailers ship what was put away that day">No stock to ship</td><td>{e.kpis.missed_no_stock}</td><td>{e.compare.missed_no_stock}</td></tr>
+              ) : null}
+              {e.kpis.missed_no_space || e.compare.missed_no_space ? (
+                <tr><td title="inbound pallets with no empty rack slot left">No open slot</td><td>{e.kpis.missed_no_space}</td><td>{e.compare.missed_no_space}</td></tr>
+              ) : null}
+              <tr><td>Travel per pallet</td><td>{feet(e.kpis.travel_m_per_pallet)}</td><td>{feet(e.compare.travel_m_per_pallet)}</td></tr>
+              <tr><td>Mean task</td><td>{e.kpis.mean_task_min} min</td><td>{e.compare.mean_task_min} min</td></tr>
+              <tr><td>Fleet utilization</td><td>{pct(e.kpis.utilization)}</td><td>{pct(e.compare.utilization)}</td></tr>
+            </tbody>
+          </table>
+          <dl className="facts ops-bottlenecks">
+            {e.bottlenecks.aisle_meetings_s.length ? (
+              <div><dt>Forklifts meet</dt><dd>{e.bottlenecks.aisle_meetings_s.slice(0, 3).map((x) => `${x.where} ${Math.round(x.seconds / 60)} min`).join(' · ')}</dd></div>
+            ) : null}
+            {e.bottlenecks.busiest_aisles_s.length ? (
+              <div><dt>Busiest aisles</dt><dd>{e.bottlenecks.busiest_aisles_s.slice(0, 3).map((x) => `${x.aisle} ${(x.seconds / 3600).toFixed(1)} h`).join(' · ')}</dd></div>
+            ) : null}
+            {e.bottlenecks.doors_with_missed_pallets.length ? (
+              <div><dt>Trailers leaving short</dt><dd>{e.bottlenecks.doors_with_missed_pallets.slice(0, 3).map((d) => `${d.door} (${d.pallets_missed})`).join(' · ')}</dd></div>
+            ) : null}
+            {e.bottlenecks.narrow_aisles.length ? (
+              <div><dt>Narrow aisles</dt><dd>{e.bottlenecks.narrow_aisles.slice(0, 4).map((a) => `${a.aisle} ${ftIn(a.effective_width_m)}`).join(' · ')}</dd></div>
+            ) : null}
+            {e.bottlenecks.unreachable_racks.length ? (
+              <div><dt>Racks out of reach</dt><dd>{e.bottlenecks.unreachable_racks.slice(0, 6).join(', ')}</dd></div>
+            ) : null}
+          </dl>
+        </>
+      ) : null}
+    </div>
+  )
 }
 
 const SPEEDS = [1, 60, 600]
@@ -231,6 +303,7 @@ export default function TwinView({ assets, open, onClose, onExit, onFocus, onSta
                     <div><dt>Pallets put away / picked</dt><dd>{os.putaways} / {os.picks}</dd></div>
                     <div><dt>Next truck</dt><dd>{os.nextArrival ? new Date(os.nextArrival).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'none today'}</dd></div>
                   </dl>
+                  <OpsPlanner ops={ops} />
                   <div className="row">
                     <label className="twin-check"><input type="checkbox" checked={ops.on} onChange={(e) => ops.setOn(e.target.checked)} /> Animate trucks and forklifts</label>
                     <label className="twin-check"><input type="checkbox" checked={ops.routes} disabled={!ops.on} onChange={(e) => ops.setRoutes(e.target.checked)} /> Forklift routes</label>

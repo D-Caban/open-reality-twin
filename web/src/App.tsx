@@ -21,6 +21,7 @@ import {
   fetchVoxels,
   loadVoxels,
   fetchKnowledge,
+  fetchOpsPlan,
   health,
   importScene,
   listDeliverables,
@@ -39,6 +40,7 @@ import {
   generateModel,
   photoDataUrl,
   type ModelFormats,
+  type EngineOpsDay,
   type AskResult,
   type Deliverables,
   type DocumentName,
@@ -55,7 +57,7 @@ import Welcome from './components/Welcome'
 import { primName, primPath, stageTree } from './lib/stage'
 import { toUSDA } from './lib/usd'
 import { voxelizeCloud, type CloudVoxels } from './lib/voxelize'
-import { dayOf, opsStats, planOps, TRUCK } from './viewer/OpsSim'
+import { dayOf, opsStats, planOps, TRUCK, withEngine } from './viewer/OpsSim'
 import type { SimClock } from './viewer/OpsLayer'
 import { buildTwin, STATUS_COLOUR, type Status as TwinStatus, type TwinAsset } from './lib/twin'
 import { deviation as measureDeviation, registerModel, type Deviation, type FitResult } from './viewer/ScanFit'
@@ -255,6 +257,10 @@ export default function App() {
   const [twinSel, setTwinSel] = useState<string | null>(null)
   const [opsOn, setOpsOn] = useState(true)
   const [opsRoutes, setOpsRoutes] = useState(true)
+  // the engine's plan of the day (routes on the scanned floor, optimized dispatch), when the engine is running
+  const [opsEngine, setOpsEngine] = useState<{ job: string; fleet: number | null; day: EngineOpsDay } | null>(null)
+  const [opsFleet, setOpsFleet] = useState<number | null>(null)
+  const [opsEngineErr, setOpsEngineErr] = useState<string | null>(null)
   const twinClock = useRef<SimClock>({ t: Date.now(), wall: performance.now(), rate: 1 })
   const onTwinClock = useCallback((t: number, rate: number) => { twinClock.current = { t, wall: performance.now(), rate } }, [])
   const [pinInput, setPinInput] = useState({ x: '', y: '', z: '' })
@@ -1477,9 +1483,28 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const selElModel = selModel ? designModels[selModel.index] ?? null : null
 
   // ------------------------------------------------------------------ live twin
-  const opsPlan = useMemo(() => (sceneDoc ? planOps(sceneDoc) : null), [sceneDoc])
+  useEffect(() => { setOpsEngine(null); setOpsFleet(null); setOpsEngineErr(null) }, [jobId])
+  useEffect(() => {
+    if (!twinOn || !jobId || !apiOk || !sceneDoc) return
+    if (opsEngine && opsEngine.job === jobId && opsEngine.fleet === opsFleet) return
+    let live = true
+    setOpsEngineErr(null)
+    fetchOpsPlan(jobId, opsFleet ?? undefined)
+      .then((day) => { if (live) setOpsEngine({ job: jobId, fleet: opsFleet, day }) })
+      .catch((e: Error) => { if (live) setOpsEngineErr(e.message) })
+    return () => { live = false }
+  }, [twinOn, jobId, apiOk, sceneDoc, opsFleet, opsEngine])
+  const opsBase = useMemo(() => (sceneDoc ? planOps(sceneDoc) : null), [sceneDoc])
+  const engineDayPlan = opsEngine && opsEngine.job === jobId ? opsEngine.day : null
+  const opsPlan = useMemo(() => (opsBase && engineDayPlan ? withEngine(opsBase, engineDayPlan) : opsBase), [opsBase, engineDayPlan])
   const opsKey = fileName ?? 'scene'
   const opsProps = useMemo(() => (opsPlan ? {
+    engine: opsPlan.engine ? { kpis: opsPlan.engine.kpis, compare: opsPlan.engine.compare, bottlenecks: opsPlan.engine.bottlenecks } : null,
+    engineState: (opsPlan.engine ? (opsEngine?.fleet === opsFleet ? 'ready' : 'loading')
+      : opsEngineErr ? 'error' : jobId && apiOk ? 'loading' : 'off') as 'ready' | 'loading' | 'error' | 'off',
+    engineError: opsEngineErr,
+    fleet: opsFleet ?? opsPlan.engine?.kpis.forklifts ?? opsPlan.forklifts,
+    setFleet: (n: number) => setOpsFleet(n),
     stats: (t: number) => opsStats(opsPlan, dayOf(opsPlan, t, opsKey), t),
     on: opsOn, setOn: setOpsOn, routes: opsRoutes, setRoutes: setOpsRoutes,
     schedule: (t: number) => {
@@ -1494,7 +1519,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       })
       return rows.map((r) => r.join(',')).join('\n')
     },
-  } : null), [opsPlan, opsKey, opsOn, opsRoutes])
+  } : null), [opsPlan, opsKey, opsOn, opsRoutes, opsEngine, opsFleet, opsEngineErr, jobId, apiOk])
   useEffect(() => { if (panel === 'twin') setTwinOn(true) }, [panel])
   useEffect(() => { if (!twinAssets.length) { setTwinOn(false); setTwinSel(null) } }, [twinAssets])
   const twinWorld = useCallback((a: TwinAsset) => new THREE.Vector3(...a.pos).applyMatrix4(sceneMatrix), [sceneMatrix])

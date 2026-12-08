@@ -25,7 +25,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -886,6 +886,74 @@ def get_voxel_graph(job_id: str, connectivity: int = 6, levels: int = 0) -> File
         _write_atomic(out, voxcore.graph_npz(vox, connectivity, levels))
     suffix = f"-c{connectivity}" + (f"-l{levels}" if levels else "")
     return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-voxel-graph{suffix}.npz")
+
+
+# ------------------------------------------------------------------ operations (seg3d.scene.ops)
+_OPS_LOCK = threading.Lock()  # a site's shortest-path cache is not thread-safe
+
+
+def _ops_scene(job_id: str) -> tuple[str, int]:
+    job = _job_dir(job_id)
+    path = _local(job, "scene.json")
+    if path is None:
+        raise HTTPException(409, "No scene graph yet: run segmentation first")
+    return str(path), path.stat().st_mtime_ns
+
+
+@functools.lru_cache(maxsize=4)
+def _ops_site(scene_path: str, _mtime_ns: int):
+    from seg3d.scene import ops
+
+    site = ops.build_site(json.loads(Path(scene_path).read_text(encoding="utf-8")))
+    if not site.docks or not site.slots:
+        raise HTTPException(409, "Operations need loading doors (at least 2.4 m wide) and racks with pallet slots")
+    return site
+
+
+@functools.lru_cache(maxsize=6)
+def _ops_plan(scene_path: str, mtime_ns: int, forklifts: int | None, strategy: str) -> bytes:
+    """The day as gzipped JSON (a large building's day is a few MB of keyframes, a few hundred KB zipped)."""
+    import gzip
+
+    from seg3d.scene import ops
+
+    site = _ops_site(scene_path, mtime_ns)
+    day = ops.plan_day(site, forklifts, strategy)
+    other = ops.plan_day(site, forklifts, "baseline" if strategy == "optimized" else "optimized", keys=False)
+    body = {**day, "compare": other["kpis"], "bottlenecks": ops.bottlenecks(site, day)}
+    return gzip.compress(json.dumps(body, separators=(",", ":")).encode(), compresslevel=6)
+
+
+@app.get("/jobs/{job_id}/ops/plan")
+def ops_plan(request: Request, job_id: str, forklifts: int | None = None, strategy: str = "optimized") -> Response:
+    """A simulated day of dock operations on the job's floor, 6 am to 8 pm: trailers at the loading doors
+    (the web twin's schedule), forklift put-away and picks routed on the floor grid. Returns trucks, tasks with
+    keyframes (ms from local midnight; the twin plays them), slots filled, KPIs, the other strategy's KPIs
+    (compare) and bottlenecks. strategy: optimized (most urgent trailer, nearest open slot) or baseline."""
+    if strategy not in ("optimized", "baseline"):
+        raise HTTPException(400, "strategy must be optimized or baseline")
+    if forklifts is not None and not 1 <= forklifts <= 40:
+        raise HTTPException(400, "forklifts must be 1 to 40")
+    key = _ops_scene(job_id)
+    with _OPS_LOCK:
+        z = _ops_plan(*key, forklifts, strategy)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(z, media_type="application/json", headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    import gzip
+
+    return Response(gzip.decompress(z), media_type="application/json")
+
+
+@app.get("/jobs/{job_id}/ops/fleet")
+def ops_fleet(job_id: str, max_forklifts: int = 30) -> dict[str, Any]:
+    """Fleet sizing: optimized days for growing fleets until no pallet is late, with the KPIs of each size."""
+    from seg3d.scene import ops
+
+    if not 1 <= max_forklifts <= 60:
+        raise HTTPException(400, "max_forklifts must be 1 to 60")
+    key = _ops_scene(job_id)
+    with _OPS_LOCK:
+        return ops.fleet_size(_ops_site(*key), max_forklifts)
 
 
 class SceneImport(BaseModel):
