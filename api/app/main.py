@@ -555,12 +555,41 @@ def _write_knowledge(job: Path) -> dict:
         (job / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         vpath.write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
         scene_ft = to_imperial(scene)
+        try:  # the viewer's compact copy, made now so the first view does not wait for it
+            _voxels_vxm(job)
+        except Exception:  # noqa: BLE001 — made on request instead
+            pass
     K = build_knowledge(scene_ft, use_owlrl=_use_owlrl())
     name = (scene.get("meta") or {}).get("name", job.name)
     web = web_payload(K, name)
     (job / "knowledge.json").write_text(json.dumps(web, separators=(",", ":")), encoding="utf-8")
     (job / "knowledge.ttl").write_text(turtle(K, name), encoding="utf-8")
     return web
+
+
+def _fresh(out: Path, src: Path) -> bool:
+    return out.is_file() and out.stat().st_mtime_ns >= src.stat().st_mtime_ns
+
+
+def _write_atomic(out: Path, data: bytes) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(out)
+
+
+def _voxels_vxm(job: Path) -> Path:
+    """voxels.vxm (seg3d.voxcore): the voxel model as a sparse octree plus deflated attributes, about a
+    fifteenth of voxels.json. Remade whenever voxels.json is newer (the knowledge step rewrites it)."""
+    src = _local(job, "voxels.json")
+    if src is None:
+        raise HTTPException(409, "No voxel model for this job: run segmentation first")
+    out = job / "voxels.vxm"
+    if not _fresh(out, src):
+        from seg3d import voxcore
+
+        _write_atomic(out, voxcore.encode(json.loads(src.read_text(encoding="utf-8"))))
+    return out
 
 
 # ------------------------------------------------------------------ routes
@@ -828,6 +857,35 @@ def get_voxels(job_id: str) -> FileResponse:
     if not path.exists():
         raise HTTPException(409, "No voxel model for this job: run segmentation first")
     return FileResponse(path, media_type="application/json")
+
+
+@app.get("/jobs/{job_id}/voxels.vxm")
+def get_voxels_vxm(job_id: str) -> FileResponse:
+    """The voxel model in the compact VXM format (sparse octree; see seg3d.voxcore): what the viewer loads."""
+    return FileResponse(_voxels_vxm(_job_dir(job_id)), media_type="application/octet-stream")
+
+
+@app.get("/jobs/{job_id}/voxel-graph.npz")
+def get_voxel_graph(job_id: str, connectivity: int = 6, levels: int = 0) -> FileResponse:
+    """The voxel model as a graph for GNN training, NumPy .npz in PyTorch Geometric layout: pos, x (r, g, b,
+    height), y (class), obj, ijk and edge_index (2, E). connectivity 6, 18 or 26 neighbours; levels > 0
+    merges 2**levels-voxel cubes first."""
+    if connectivity not in (6, 18, 26):
+        raise HTTPException(400, "connectivity must be 6, 18 or 26")
+    if not 0 <= levels <= 4:
+        raise HTTPException(400, "levels must be 0 to 4")
+    job = _job_dir(job_id)
+    src = _local(job, "voxels.json")
+    if src is None:
+        raise HTTPException(409, "No voxel model for this job: run segmentation first")
+    out = job / "deliverables" / f"voxel-graph-c{connectivity}-l{levels}.npz"
+    if not _fresh(out, src):
+        from seg3d import voxcore
+
+        vox = json.loads(src.read_text(encoding="utf-8"))
+        _write_atomic(out, voxcore.graph_npz(vox, connectivity, levels))
+    suffix = f"-c{connectivity}" + (f"-l{levels}" if levels else "")
+    return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-voxel-graph{suffix}.npz")
 
 
 class SceneImport(BaseModel):
@@ -1148,7 +1206,7 @@ def put_attached(job_id: str, body: Attached) -> dict[str, Any]:
 
 DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
                 "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip",
-                "splat.spz": "application/octet-stream"}
+                "splat.spz": "application/octet-stream", "voxel-graph.npz": "application/octet-stream"}
 
 
 def _splat_source(job: Path) -> Path | None:
@@ -1210,6 +1268,8 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
         docs.append("objects.zip")
     if _splat_source(job) is not None:
         docs.append("splat.spz")
+    if (job / "voxels.json").exists() or "voxels.json" in store.names(job_id, "voxels.json"):
+        docs.append("voxel-graph.npz")
     return {"documents": docs, "objects": objects, "units": "ft"}
 
 
@@ -1221,6 +1281,8 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
         raise HTTPException(404, f"Unknown deliverable. Available: {', '.join(DELIVERABLES)}")
     if name == "splat.spz":
         return get_splat_spz(job_id)
+    if name == "voxel-graph.npz":
+        return get_voxel_graph(job_id)
     job = _job_dir(job_id)
     if name == "objects.zip":
         if not _local(job, name):

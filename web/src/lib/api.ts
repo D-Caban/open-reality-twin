@@ -2,6 +2,9 @@
  * The API: VITE_API_URL when set; the Vite dev / preview servers talk to a local API on :8787; a build
  * served by the API itself (one app) uses its own origin.
  */
+import type { VoxelPayload } from '../viewer/VoxelModel'
+import { decodeVxm, vxmSupported } from './vxm'
+
 const devPorts = ['5173', '4173']
 const API_BASE: string = import.meta.env.VITE_API_URL ??
   (typeof window !== 'undefined' && !devPorts.includes(window.location.port) && window.location.protocol.startsWith('http')
@@ -192,7 +195,7 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   return res.json()
 }
 
-export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip' | 'splat.spz'
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip' | 'splat.spz' | 'voxel-graph.npz'
 
 export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`
@@ -235,9 +238,25 @@ export async function fetchScene<T>(jobId: string, units: 'm' | 'ft' = 'm'): Pro
   return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/scene${units === 'ft' ? '?units=ft' : ''}`))
 }
 
-/** Voxel model built with the scene graph. */
-export async function fetchVoxels<T>(jobId: string): Promise<T> {
-  return json<T>(await jobFetch(`${API_BASE}/jobs/${jobId}/voxels.json`))
+/** Voxel model built with the scene graph: the compact VXM file, or voxels.json from an API without it. */
+export async function fetchVoxels(jobId: string): Promise<VoxelPayload> {
+  return loadVoxels(`${API_BASE}/jobs/${jobId}`, jobFetch)
+}
+
+/** dir/voxels.vxm, falling back to dir/voxels.json (an older API or sample, or a browser without
+ *  DecompressionStream). */
+export async function loadVoxels(dir: string, get: (url: string) => Promise<Response> = fetch): Promise<VoxelPayload> {
+  if (vxmSupported()) {
+    const res = await get(`${dir}/voxels.vxm`)
+    if (res.ok) return decodeVxm(await res.arrayBuffer())
+    if (res.status !== 404) await json(res) // throws the API's message (e.g. 409: not segmented yet)
+  }
+  return json<VoxelPayload>(await get(`${dir}/voxels.json`))
+}
+
+/** The voxel model as a graph for GNN training (PyTorch Geometric layout, .npz). */
+export function voxelGraphUrl(jobId: string, connectivity: 6 | 18 | 26 = 6, levels = 0): string {
+  return `${API_BASE}/jobs/${jobId}/voxel-graph.npz?connectivity=${connectivity}&levels=${levels}`
 }
 
 /** Start a job from a scene graph the viewer already has (Q&A and deliverables without a scan upload). */

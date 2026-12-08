@@ -98,7 +98,7 @@ clash/clearance -> simulation      issues store, streams, ask relay        (Voxe
   for large trees.
 * Components: `StudioViewer`, `VoxelLayer` (worker meshing), `PointLayer`, `SelectionGlow`, `SectionBox`,
   `MeasureTool`, `ModelBrowser`, `PropertiesPanel`, `IssuesPanel`, `AskPanel`, `Timeline`.
-* API contract: `GET /jobs/{id}/scene.json|voxels.json|points.bin`, `POST/GET /issues`, `POST /ask`, plus the
+* API contract: `GET /jobs/{id}/scene.json|voxels.vxm|voxels.json|points.bin`, `POST/GET /issues`, `POST /ask`, plus the
   stage 1 tools as REST endpoints. Same JSON as the VoxelMind page.
 * Tests: pytest (engine, with Open3D), vitest (stores, tools), Playwright (hover glow, select, section box,
   measure, issue pin) with screenshots; `npm run build` clean; Vercel preview per PR.

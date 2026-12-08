@@ -185,7 +185,7 @@ converts in about 12 s and segments in about 20 s into 30 rack rows with slot oc
 openings, the sprinkler, HVAC, electrical and lighting systems, and the clear height to the girders.
 
 API: `POST /jobs/{model}/segment {"method": "bim"}` (any `kind: "model"` job takes this path), then `GET /jobs/{model}/scene`,
-`/voxels.json`, `/knowledge.json` and `POST /jobs/{model}/ask` as for a scan.
+`/voxels.vxm` (or `/voxels.json`), `/knowledge.json` and `POST /jobs/{model}/ask` as for a scan.
 
 API: `POST /jobs/upload {"filename", "bytes", "kind": "model"}` → `PUT /jobs/{id}/chunk` → `POST /jobs/{id}/upload/finish`
 → `POST /jobs/{id}/convert {"unit": null}` (poll `GET /jobs/{id}` until `status` is `converted`) → `GET /jobs/{id}/model.glb`,
@@ -229,9 +229,9 @@ Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentatio
   HTML audit report, the OpenUSD stage (`scene.usda`, Omniverse / Isaac), the scene graph (`scene.graphml`) and every
   object as its own PLY in the scan's coordinates (`objects.zip`; one object from the Selection panel).
   `GET /jobs/{id}/deliverables` lists them; `GET /jobs/{id}/deliverables/{floorplan.svg | floorplan.dxf | report.html |
-  scene.usda | scene.graphml | objects.zip}`; one object: `GET /jobs/{id}/files/objects/{ID}.ply`.
+  scene.usda | scene.graphml | objects.zip | voxel-graph.npz}`; one object: `GET /jobs/{id}/files/objects/{ID}.ply`.
 
-API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.json` (voxel model) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
+API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.vxm` (voxel model; `voxels.json` is the same model as JSON) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
 `POST /jobs/from-scene {"scene": {...}}` starts a job from an existing metric scene graph (the sample warehouse uses it, so Q&A and deliverables work without uploading a scan).
 
 | Env var | Default | Meaning |
@@ -318,6 +318,24 @@ Picking, zoom-to-cursor, zoom window and walk collision query a sparse voxel ind
 federated models (point cloud + voxel model in one index). The controller (`web/src/nav/NavigationController.ts`) is
 framework-free; three.js' OrbitControls / PointerLockControls were reviewed but not used, because neither has a pivot set by
 picking, zoom toward the cursor with a geometry stop, or walk collision.
+
+### Voxel core (file format, lookups, training graphs)
+
+`api/seg3d/voxcore.py` holds the voxel model's storage and queries, with ideas from
+[VoxelForge](https://github.com/andrewrgarcia/voxelforge) (BSD-3: per-voxel data, a sparse octree of child bit masks, the
+grid as a graph for GNNs) rebuilt in NumPy so it needs no C++ build or PyTorch and scales to millions of voxels.
+
+- **VXM files** (`voxels.vxm`): occupancy as a sparse octree (one byte per internal node), voxels in Morton order, colour
+  as a palette plus an index per voxel, class and object ids, each section deflated. The viewer loads it with
+  `web/src/lib/vxm.ts` (falls back to `voxels.json` for an older API). The IFC sample `samples/warehouse-dc.ifc` at 8 in (1.71 M
+  voxels): 27.4 MB of JSON → 1.54 MB, decoded in the browser in about 80 ms. The sample warehouse: 9.6 MB → 0.81 MB.
+- **Lookups**: `VoxelIndex` answers which voxel sits in a cell, a voxel's 6/18/26 neighbours, voxels in a box and the top
+  of each column, with sorted keys and binary search (no dense grid in memory).
+- **Training graphs**: `GET /jobs/{id}/voxel-graph.npz?connectivity=6|18|26&levels=0..4` (or the "Voxel graph" download)
+  is the voxel adjacency graph in PyTorch Geometric layout: `pos`, `x` (r, g, b, height), `y` (class), `obj`, `ijk`,
+  `edge_index`. `levels` merges 2ˡ-voxel cubes first (majority class, mean colour). Load it with
+  `torch_geometric.data.Data(**{k: torch.from_numpy(z[k]) for k in ("pos", "x", "y", "edge_index")})`. The 1.71 M-voxel
+  IFC warehouse makes 7.8 M directed edges in about 5 s.
 
 ### Rendering performance
 
@@ -430,7 +448,7 @@ Ideas taken from, with thanks (this project is not affiliated with any of them):
 
 ## Demo data
 
-- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model, 600k-point scan, knowledge
+- Sample warehouse: `web/public/samples/warehouse/` (scene graph in metres and feet, voxel model as VXM, 600k-point scan, knowledge
   graph); rebuild with `python scripts/make_warehouse_sample.py` (needs seg3d), then the knowledge build above
 - Built-in sample: `web/public/samples/demo-room.ply`
 - Design-model sample: `samples/warehouse-dc.ifc`, a 400 × 250 ft IFC4 distribution centre (dock doors, office and

@@ -19,6 +19,7 @@ import {
   fetchPreviewPly,
   fetchScene,
   fetchVoxels,
+  loadVoxels,
   fetchKnowledge,
   health,
   importScene,
@@ -140,6 +141,7 @@ const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean 
   'scene.usda': { label: 'OpenUSD', title: 'Omniverse / Isaac stage: one prim per object and MEP element' },
   'scene.graphml': { label: 'Scene graph', title: 'GraphML for Gephi, yEd or NetworkX' },
   'objects.zip': { label: 'All objects (PLY, ZIP)', title: "Every object's own scan points, in the scan's coordinates" },
+  'voxel-graph.npz': { label: 'Voxel graph (NPZ)', title: 'The voxel model as a graph for GNN training: pos, x, y (class), edge_index in PyTorch Geometric layout, 6-neighbour' },
   'splat.spz': { label: 'Splats (SPZ)', title: 'The Gaussian splat capture compressed to SPZ (about a tenth of a 3DGS .ply), for SuperSplat, Spark and other splat viewers' },
 }
 
@@ -1188,7 +1190,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         const [doc, docFt, vox, know] = await Promise.all([
           fetchScene<SceneDoc>(jobId).catch(() => null),
           fetchScene<unknown>(jobId, 'ft').catch(() => null),
-          fetchVoxels<VoxelPayload>(jobId).catch(() => null),
+          fetchVoxels(jobId).catch(() => null),
           fetchKnowledge<KnowledgeJson>(jobId),
         ])
         setSceneDoc(doc)
@@ -1218,11 +1220,12 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       }
       // the scan itself is optional (a static host that cannot serve .ply still shows the voxel model)
       const plyR = fetch(`${SAMPLE}/warehouse.ply`).then((r) => (r.ok ? r.arrayBuffer().then(loadPly) : null)).catch(() => null)
-      const [docR, ftR, voxR] = await Promise.all([get('scene.json'), get('scene_ft.json'), get('voxels.json')])
+      const [docR, ftR] = await Promise.all([get('scene.json'), get('scene_ft.json')])
+      const voxR = loadVoxels(SAMPLE).catch((e: Error) => { throw new Error(`Sample voxel model unreadable (${SAMPLE}/voxels.vxm; run scripts/make_warehouse_sample.py): ${e.message}`) })
       // the knowledge graph is optional: the model works without it
       const knowR = fetch(`${SAMPLE}/knowledge.json`).then((r) => (r.ok ? (r.json() as Promise<KnowledgeJson>) : null)).catch(() => null)
       setBusy('Meshing the voxel model…')
-      const [doc, docFt, vox, ply, know] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR.json() as Promise<VoxelPayload>, plyR, knowR])
+      const [doc, docFt, vox, ply, know] = await Promise.all([docR.json() as Promise<SceneDoc>, ftR.json() as Promise<unknown>, voxR, plyR, knowR])
       setKg(know ? new TripleStore(know) : null)
       setCloud(ply)
       setSceneDoc(doc)
@@ -1607,7 +1610,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       const [doc, docFt, vox, know] = await Promise.all([
         fetchScene<SceneDoc>(model.id).catch(() => null),
         fetchScene<unknown>(model.id, 'ft').catch(() => null),
-        fetchVoxels<VoxelPayload>(model.id).catch(() => null),
+        fetchVoxels(model.id).catch(() => null),
         fetchKnowledge<KnowledgeJson>(model.id),
       ])
       if (!doc) throw new Error('The engine segmented the model but its scene graph could not be read. Run Segment again.')
