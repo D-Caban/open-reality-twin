@@ -1264,8 +1264,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setShowModel(true)
       setShowPoints(false)
       setBusy(null)
-      // the demo opens as an operating twin: live readings, alarms and the equipment's product data
-      if (new URLSearchParams(window.location.search).get('twin') !== '0') { setTwinOn(true); if (!NARROW()) setPanel('twin') }
+      // the sample opens as a clean model; Live twin on the rail (or ?twin=1) turns on readings, alarms and operations
+      if (new URLSearchParams(window.location.search).get('twin') === '1') { setTwinOn(true); if (!NARROW()) setPanel('twin') }
       // with the API running, the same scene graph answers questions and makes deliverables
       try {
         const job = await importScene(doc, 'warehouse-scene.json')
