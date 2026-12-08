@@ -89,7 +89,7 @@ with [Spark](https://sparkjs.dev) (three.js, MIT), in the same scene as the voxe
 
 ## Live twin (operations)
 
-**Live twin** on the rail (opens with the sample warehouse) turns the scan into an operating digital twin, in the
+**Live twin** on the rail (with the sample warehouse; `?twin=1` opens it straight away) turns the scan into an operating digital twin, in the
 spirit of NVIDIA Omniverse operations twins:
 
 - **Equipment from the scan**: the systems and objects the scan found (supply / return air, sprinklers, lighting,
