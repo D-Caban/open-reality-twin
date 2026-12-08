@@ -321,7 +321,7 @@ The two toolbar tools follow Navisworks' **Select** and **Walk**
   Ctrl + left drag) glides sideways and up / down, Shift faster; rising turns gravity off. The wheel tilts the view
   (*Reverse scroll in Walk* flips it); ↑ ↓ walk, ← → turn, Shift runs.
 
-Settings (gear) are kept short: *Reverse orbit*, *Reverse scroll in Walk*, walk speed and eye height. Gravity and
+Settings (gear) are kept short: *Reverse orbit*, *Reverse scroll in Walk*, walk speed, eye height and field of view (20–120°, default 55°; drag the slider or type a number). Gravity and
 collision are buttons on the Walk bar.
 
 | Tool | Key | Mouse |

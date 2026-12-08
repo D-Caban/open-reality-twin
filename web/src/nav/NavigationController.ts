@@ -78,7 +78,13 @@ export type NavSettings = {
   invertOrbit: boolean
   /** walk / look, wheel tilt: wheel up looks down instead of up */
   invertWheel: boolean
+  /** vertical field of view, degrees */
+  fov: number
 }
+
+/** field of view limits, degrees */
+export const FOV_MIN = 20
+export const FOV_MAX = 120
 
 export const DEFAULT_SETTINGS: NavSettings = {
   lookSensitivity: 0.0028,
@@ -101,6 +107,7 @@ export const DEFAULT_SETTINGS: NavSettings = {
   invertTurn: false,
   invertOrbit: false,
   invertWheel: false,
+  fov: 55,
 }
 
 /** Tool shortcuts (digits are free in every mode: WASD / QE / arrows drive walk and fly). */
@@ -246,6 +253,12 @@ export class NavigationController {
 
   setSettings(s: Partial<NavSettings>) {
     this.settings = { ...this.settings, ...s }
+    const fov = THREE.MathUtils.clamp(Number(this.settings.fov) || DEFAULT_SETTINGS.fov, FOV_MIN, FOV_MAX)
+    this.settings.fov = fov
+    if (this.camera.fov !== fov) {
+      this.camera.fov = fov
+      this.camera.updateProjectionMatrix()
+    }
     this.changed()
   }
 

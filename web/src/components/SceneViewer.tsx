@@ -48,7 +48,7 @@ const MOVING_DPR = BASE_DPR > 1.2 ? 1 : Math.max(0.6, BASE_DPR * 0.75)
 const IDLE_MS = 250
 // v3: only the settings the panel still shows are kept (older saved schemes would override the defaults)
 const PREFS_KEY = 'ort.navigation.v3'
-const PREF_KEYS = ['walkSpeed', 'eyeHeight', 'collision', 'invertOrbit', 'invertWheel'] as const
+const PREF_KEYS = ['walkSpeed', 'eyeHeight', 'collision', 'invertOrbit', 'invertWheel', 'fov'] as const
 
 export type ViewerProps = {
   /** navigation toolbar shown (opened from the gear key on the left rail); default shown */
