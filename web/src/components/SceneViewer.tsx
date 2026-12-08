@@ -46,8 +46,9 @@ const LOW = typeof window !== 'undefined' && new URLSearchParams(window.location
 const BASE_DPR = LOW ? 1 : Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.75)
 const MOVING_DPR = BASE_DPR > 1.2 ? 1 : Math.max(0.6, BASE_DPR * 0.75)
 const IDLE_MS = 250
-// v2: Navisworks Select / Walk controls (older saved schemes would override them)
-const PREFS_KEY = 'ort.navigation.v2'
+// v3: only the settings the panel still shows are kept (older saved schemes would override the defaults)
+const PREFS_KEY = 'ort.navigation.v3'
+const PREF_KEYS = ['walkSpeed', 'eyeHeight', 'collision', 'invertOrbit', 'invertWheel'] as const
 
 export type ViewerProps = {
   /** navigation toolbar shown (opened from the gear key on the left rail); default shown */
@@ -189,12 +190,36 @@ type WorldProps = ViewerProps & {
   onController: (ctl: NavigationController | null) => void
   ctlRef: React.RefObject<NavigationController | null>
   readout: React.RefObject<HTMLDivElement | null>
-  pivotDot: React.RefObject<HTMLDivElement | null>
   labels: React.RefObject<HTMLDivElement | null>
 }
 
+/** The orbit pivot: a small see-through voxel drawn over the model, the same size on screen at any distance. */
+function makePivotVoxel() {
+  const g = new THREE.Group()
+  g.name = 'pivot-voxel'
+  g.visible = false
+  g.renderOrder = 999
+  const box = new THREE.BoxGeometry(1, 1, 1)
+  const fill = new THREE.Mesh(box, new THREE.MeshBasicMaterial({ color: 0x5fd3ff, transparent: true, opacity: 0.28, depthTest: false, depthWrite: false }))
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(box), new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthTest: false }))
+  fill.renderOrder = 999
+  edges.renderOrder = 1000
+  g.add(fill, edges)
+  return g
+}
+/** the pivot voxel's edge on screen, px */
+const PIVOT_PX = 14
+
 function World(props: WorldProps) {
   const { camera, gl, scene, invalidate, setDpr } = useThree()
+  const pivotVoxel = useMemo(makePivotVoxel, [])
+  useEffect(() => {
+    scene.add(pivotVoxel)
+    return () => {
+      scene.remove(pivotVoxel)
+      pivotVoxel.traverse((o) => { if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) { o.geometry.dispose(); (o.material as THREE.Material).dispose() } })
+    }
+  }, [scene, pivotVoxel])
   const { cloud, voxels, built, section, sky } = props
   const models = props.models
   const live = useRef(props)
@@ -612,19 +637,16 @@ function World(props: WorldProps) {
         el.style.transform = `translate(${r.left - host.left + ((v.x + 1) / 2) * r.width}px, ${r.top - host.top + ((1 - v.y) / 2) * r.height}px) translate(-50%, -50%)`
       })
     }
-    // the white pivot dot (orbit drags, a freshly set pivot)
-    const dot = props.pivotDot.current
-    if (dot) {
-      const show = ctl.pivotVisible()
-      if (show) {
-        const v = ctl.pivot.clone().project(camera)
-        const r = gl.domElement.getBoundingClientRect()
-        const host = dot.parentElement!.getBoundingClientRect()
-        dot.style.transform = `translate(${r.left - host.left + ((v.x + 1) / 2) * r.width}px, ${r.top - host.top + ((1 - v.y) / 2) * r.height}px)`
-        if (v.z > 1) dot.style.display = 'none'
-        else dot.style.display = 'block'
-        if (now < ctl.pivotFlashUntil) window.setTimeout(() => invalidate(), ctl.pivotFlashUntil - now + 20)
-      } else dot.style.display = 'none'
+    // the pivot voxel (orbit drags, a freshly set pivot): sized to a constant few pixels, aligned with the world grid
+    const show = ctl.pivotVisible()
+    pivotVoxel.visible = show
+    if (show) {
+      const cam = camera as THREE.PerspectiveCamera
+      const depth = Math.max(ctl.pivot.clone().sub(cam.position).dot(new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion)), 0.05)
+      const perPx = (2 * depth * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)) / Math.max(gl.domElement.clientHeight, 1)
+      pivotVoxel.position.copy(ctl.pivot)
+      pivotVoxel.scale.setScalar(perPx * PIVOT_PX)
+      if (now < ctl.pivotFlashUntil) window.setTimeout(() => invalidate(), ctl.pivotFlashUntil - now + 20)
     }
     const moving = now - lastMove.current < IDLE_MS
     layer?.setLod(moving)
@@ -763,7 +785,6 @@ function SelectionOverlay({ boxes, highlight, markers }: { boxes: THREE.Box3[]; 
 export function SceneViewer(props: ViewerProps) {
   const ctlRef = useRef<NavigationController | null>(null)
   const readout = useRef<HTMLDivElement>(null)
-  const pivotDot = useRef<HTMLDivElement>(null)
   const labels = useRef<HTMLDivElement>(null)
   const [measures, setMeasures] = useState<Measure[]>([])
   const [pending, setPending] = useState<THREE.Vector3 | null>(null)
@@ -790,7 +811,7 @@ export function SceneViewer(props: ViewerProps) {
     // this browser's saved navigation preferences (mouse scheme, speeds, eye height …)
     try {
       const saved = JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? 'null')
-      if (saved && typeof saved === 'object') c.setSettings(saved)
+      if (saved && typeof saved === 'object') c.setSettings(Object.fromEntries(PREF_KEYS.filter((k) => k in saved).map((k) => [k, saved[k]])))
     } catch { /* storage unavailable: defaults */ }
     setTool(c.tool)
     setSettings(c.settings)
@@ -818,8 +839,7 @@ export function SceneViewer(props: ViewerProps) {
         last = c.settings
         setSettings(c.settings)
         // preferences only: gravity / free movement are situational and start fresh each visit
-        const { gravity: _g, freeMove: _f, ...prefs } = c.settings
-        void _g; void _f
+        const prefs = Object.fromEntries(PREF_KEYS.map((k) => [k, c.settings[k]]))
         try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch { /* not saved */ }
       }
     }
@@ -852,7 +872,7 @@ export function SceneViewer(props: ViewerProps) {
           gl.shadowMap.autoUpdate = false // redrawn on scene changes only (see refresh)
         }}
       >
-        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} pivotDot={pivotDot} labels={labels} />
+        <World {...props} built={built} onController={onController} ctlRef={ctlRef} readout={readout} labels={labels} />
         <SelectionOverlay boxes={props.selectionBoxes} highlight={props.highlightBoxes} markers={props.highlightMarkers} />
         {props.ops ? <OpsLayer plan={props.ops.plan} planKey={props.ops.key} clock={props.ops.clock} toWorld={props.ops.toWorld} routes={props.ops.routes} /> : null}
         {(props.twinMarkers ?? []).map((m) => (
@@ -899,7 +919,6 @@ export function SceneViewer(props: ViewerProps) {
             })}
           </div>
           <div className="viewer-readout" ref={readout} />
-          <div className="pivot-dot" ref={pivotDot} aria-hidden="true" />
         </>
       )}
     </div>

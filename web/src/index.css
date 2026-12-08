@@ -522,10 +522,6 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
   position: absolute; right: 12px; bottom: 82px; z-index: 5; font-size: 11.5px; color: #dfe7ef; padding: 0.2rem 0.5rem;
   border-radius: 6px; background: rgba(10, 14, 19, 0.6); pointer-events: none; font-variant-numeric: tabular-nums; font-family: var(--mono);
 }
-.pivot-dot {
-  position: absolute; left: 0; top: 0; z-index: 4; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%;
-  background: #fff; box-shadow: 0 0 0 2px rgba(10, 16, 23, 0.55), 0 0 10px rgba(255, 255, 255, 0.8); pointer-events: none; display: none;
-}
 
 /* exact coordinates under the cursor, and the voxel layer slider */
 .probe-hud {

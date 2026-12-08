@@ -312,14 +312,17 @@ The two toolbar tools follow Navisworks' **Select** and **Walk**
 ([mouse wheel and middle button](https://help.autodesk.com/cloudhelp/2022/ENU/Navisworks/files/GUID-6ECFF513-A523-4D1C-8638-C87E2447F469.htm),
 [Walk](https://help.autodesk.com/cloudhelp/2023/ENU/Navisworks/files/GUID-85883DD7-E2D4-4CEC-B244-9A36B07F2465.htm)):
 
-- **Select** (`V`): click selects, Ctrl + click adds or removes, `Esc` clears; the left button never moves the view.
+- **Select** (`V`): click selects, Ctrl + click adds or removes, `Esc` clears; a left drag pans (Shift + drag orbits).
   Wheel zooms toward the cursor, middle drag pans, Shift + middle drag orbits around the pivot, Shift + Ctrl + middle
   drag sets the pivot where you release it; right drag orbits too (there is no context menu). Double-click zooms to an
-  object.
+  object. While orbiting, the pivot shows as a small see-through voxel.
 - **Walk** (`7`): you stand on the floor at eye height (from an overview: on the ground floor, not on a rack or roof).
   Left drag drives: push forward to walk (further = faster), pull back to reverse, sideways to turn. Middle drag (or
-  Ctrl + left drag) glides sideways and up / down, Shift faster; rising turns gravity off. The wheel tilts the view;
-  ↑ ↓ walk, ← → turn, Shift runs.
+  Ctrl + left drag) glides sideways and up / down, Shift faster; rising turns gravity off. The wheel tilts the view
+  (*Reverse scroll in Walk* flips it); ↑ ↓ walk, ← → turn, Shift runs.
+
+Settings (gear) are kept short: *Reverse orbit*, *Reverse scroll in Walk*, walk speed and eye height. Gravity and
+collision are buttons on the Walk bar.
 
 | Tool | Key | Mouse |
 |---|---|---|
@@ -337,11 +340,11 @@ The two toolbar tools follow Navisworks' **Select** and **Walk**
 | Measure | `M` | click two points: the distance in feet and inches, with its horizontal (↔) and vertical (↕) parts |
 | Point | `P` | click to pin the exact voxel under the cursor (X, Y, Z in feet with Z from the floor, its grid cell and layer, its object) |
 
-**Mouse controls** (gear → Mouse controls; saved in the browser):
+**Mouse schemes** (Navisworks is the default; Revizto remains in the code, no longer in settings):
 
 | | Navisworks (default) | Revizto |
 |---|---|---|
-| Left drag | Select: nothing (clicks select); other tools: the tool | orbit around the point you pressed (a white dot marks it) |
+| Left drag | Select: pan (Shift: orbit), a click selects; other tools: the tool | orbit around the point you pressed (a white dot marks it) |
 | Click | Select selects (Ctrl adds or removes), Orbit sets the pivot | select |
 | Middle drag | pan (Shift: orbit · Shift + Ctrl: set the pivot) | pan |
 | Right drag | orbit | pan |
