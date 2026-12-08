@@ -518,7 +518,7 @@ export default function App() {
   const onPick = useCallback(
     (pick: Pick, mods: { shift: boolean; ctrl: boolean }) => {
       if (!pick) {
-        if (!mods.shift) { setSelected(null); setSelectedScene([]); setSelModel(null) }
+        if (!mods.shift && !mods.ctrl) { setSelected(null); setSelectedScene([]); setSelModel(null) }
         return
       }
       if (pick.kind === 'model') {
@@ -533,7 +533,8 @@ export default function App() {
         setSelected(objects[pick.index] ?? null)
       } else {
         setSelected(null)
-        setSelectedScene((cur) => (mods.shift ? (cur.includes(pick.index) ? cur.filter((k) => k !== pick.index) : [...cur, pick.index]) : [pick.index]))
+        // Ctrl + click (Navisworks) or Shift + click adds or removes
+        setSelectedScene((cur) => (mods.shift || mods.ctrl ? (cur.includes(pick.index) ? cur.filter((k) => k !== pick.index) : [...cur, pick.index]) : [pick.index]))
       }
     },
     [objects],

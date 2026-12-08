@@ -18,9 +18,11 @@ export const FIRST_PERSON: Tool[] = ['walk', 'fly', 'lookAround']
 
 /**
  * Mouse schemes.
- * navisworks: the left button runs the active tool; middle drag pans (Shift: orbits), wheel zooms. In Walk
- *   the left button drives: push the mouse forward to walk (further = faster), sideways to turn; middle
- *   drag rises / strafes; the wheel tilts the view.
+ * navisworks (as Navisworks' Select and Walk tools): with the Pointer the left button only selects (Ctrl adds
+ *   or removes); middle drag pans, Shift + middle orbits around the pivot, Shift + Ctrl + middle sets the pivot
+ *   where it is released; the wheel zooms toward the cursor. Right drag orbits too (there is no context menu).
+ *   In Walk the left button drives: push the mouse forward to walk (further = faster), sideways to turn; middle
+ *   drag (or Ctrl + left drag) glides sideways and up / down, Shift faster; the wheel tilts the view.
  * revizto: click selects; left drag orbits around the point under the cursor (a white dot marks it);
  *   right or middle drag pans; wheel zooms. In Walk: WASD with drag to look, the wheel steps.
  */
@@ -137,7 +139,9 @@ type Drag = {
   /** world point grabbed at drag start (pan / zoom drag) */
   grab: THREE.Vector3 | null
   depth: number
-  mode: 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'look' | 'window' | 'drive' | 'rise' | 'lift' | 'none'
+  mode: 'orbit' | 'freeOrbit' | 'pan' | 'zoom' | 'look' | 'window' | 'drive' | 'rise' | 'glide' | 'pivot' | 'none'
+  /** Shift held when the drag began (glide faster) */
+  fast?: boolean
   /** revizto: the left drag orbits, a click (no drag) selects */
   clickSelects?: boolean
 }
@@ -180,7 +184,7 @@ export class NavigationController {
   private anim: Anim | null = null
   private zoomQueue: { amount: number; toward: THREE.Vector3; limit: number } | null = null
   private vy = 0 // walk vertical speed
-  /** Walk, middle drag: height still to rise (+) or sink (-), eased in over the next frames */
+  /** Walk, glide: height still to rise (+) or sink (-), eased in over the next frames */
   private lift = 0
   private windowEl: HTMLDivElement
   private cleanup: (() => void)[] = []
@@ -420,6 +424,20 @@ export class NavigationController {
     }
     let floor = this.floorAt(pos.x, pos.y, pos.z)
     pos.y = floor + st.eyeHeight
+    if (!inside) {
+      // from an overview, stand on the ground floor (as Navisworks does), not on top of a rack or roof,
+      // when there is room there; else nearby, where the body fits
+      const ground = (x: number, z: number) => new THREE.Vector3(x, this.floorAt(x, b.min.y + st.stepHeight, z) + st.eyeHeight, z)
+      let best: THREE.Vector3 | null = null
+      for (let r = 0; r <= 6 && !best; r += 0.75) {
+        for (let k = 0; k < (r ? 12 : 1) && !best; k++) {
+          const a = (k / 12) * Math.PI * 2
+          const g = ground(pos.x + Math.cos(a) * r, pos.z + Math.sin(a) * r)
+          if (g.y - st.eyeHeight < pos.y - st.eyeHeight - 0.5 && this.bodyFree(g)) best = g
+        }
+      }
+      if (best) { pos = best; floor = pos.y - st.eyeHeight }
+    }
     if (!this.bodyFree(pos)) {
       // standing on top of something: try the lowest floor here instead
       floor = this.floorAt(pos.x, b.min.y + st.stepHeight, pos.z)
@@ -606,6 +624,7 @@ export class NavigationController {
 
   // ------------------------------------------------------------------ input
   private onPointerDown(e: PointerEvent) {
+    if (e.button === 1) e.preventDefault() // no browser auto-scroll: the middle button navigates
     this.dom.focus({ preventScroll: true })
     if (this.anim) this.anim = null
     if (this.path) this.path = null // grabbing the mouse takes over from a guided walk
@@ -635,16 +654,23 @@ export class NavigationController {
         clickSelects = true
       }
     }
-    if (t === 'pointer') {
-      // Pointer: a drag on the model orbits the point you last zoomed to (or clicked); a drag on empty
+    if (t === 'pointer' && revizto) {
+      // Revizto pointer: a drag on the model orbits the point you last zoomed to (or clicked); a drag on empty
       // space, Shift-drag, or a right / middle drag pans. A click selects.
       mode = e.button === 0 && hit && !e.shiftKey ? 'orbit' : e.button === 0 || e.button === 1 || e.button === 2 ? 'pan' : 'none'
       clickSelects = e.button === 0
+    } else if (t === 'pointer') {
+      // Navisworks Select: the left button only selects; the middle button navigates (below); right drag orbits
+      mode = e.button === 0 ? 'none' : e.button === 1 ? (e.shiftKey ? 'orbit' : 'pan') : e.button === 2 ? 'orbit' : 'none'
+      clickSelects = e.button === 0
     }
-    if (t === 'walk' && e.button === 1) {
-      // Walk, middle drag: push forward to rise, pull back to sink, eased so the eye glides
-      mode = 'lift'
-      if (st.gravity) this.setSettings({ gravity: false, freeMove: true })
+    if (!revizto && !firstPerson && e.button === 1 && e.shiftKey && (e.ctrlKey || e.metaKey)) {
+      // Shift + Ctrl + middle: drag to a point on the model; it becomes the pivot where the button is released
+      mode = 'pivot'
+    }
+    if (t === 'walk' && (e.button === 1 || (e.button === 0 && (e.ctrlKey || e.metaKey)))) {
+      // Walk, middle drag (or Ctrl + left drag): glide sideways and up / down; Shift glides faster
+      mode = 'glide'
     }
     const pivotBefore = this.pivot.clone()
     if (mode === 'orbit' && e.button === 0 && revizto && hit) {
@@ -655,7 +681,7 @@ export class NavigationController {
     this.drag = {
       button: e.button, x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false,
       pos: this.camera.position.clone(), quat: this.camera.quaternion.clone(), up: this.camera.up.clone(),
-      pivot: pivotBefore, grab: hit ? hit.point.clone() : null, depth, mode, clickSelects,
+      pivot: pivotBefore, grab: hit ? hit.point.clone() : null, depth, mode, clickSelects, fast: e.shiftKey,
     }
     if (mode === 'drive') this.changed() // driving runs per frame while the button is held
     try { this.dom.setPointerCapture(e.pointerId) } catch { /* ignore */ }
@@ -684,7 +710,8 @@ export class NavigationController {
       case 'look': this.look(dx, dy); break
       case 'drive': break // rate control: update() reads the offset from where the button went down
       case 'rise': this.rise(dx, dy); break
-      case 'lift': this.lift += -dy * 0.025 * Math.max(st.walkSpeed / 1.6, 0.5); break
+      case 'glide': this.glide(dx, dy, d.fast ? st.boost : 1); break
+      case 'pivot': this.pivotFlashUntil = 0; break
       case 'zoom': {
         // drag up = in, toward the point grabbed at drag start
         const toward = d.grab ?? this.camera.position.clone().addScaledVector(this.forward(), d.depth)
@@ -724,11 +751,33 @@ export class NavigationController {
     if (!blocked) c.position.copy(next)
   }
 
+  /**
+   * Walk, glide: the camera slides sideways with the mouse and rises / sinks as it moves up / down
+   * (eased, so the eye glides). Rising leaves the floor: gravity goes off until it is turned back on.
+   */
+  glide(dx: number, dy: number, fast: number) {
+    const c = this.camera
+    const st = this.settings
+    const k = 0.012 * Math.max(st.walkSpeed / 1.6, 0.4) * fast
+    if (Math.abs(dy) > 0.5 && st.gravity && Math.abs(dy) >= Math.abs(dx)) this.setSettings({ gravity: false, freeMove: true })
+    if (!st.gravity) this.lift += -dy * k * 2
+    const fw = this.forward().setY(0)
+    if (fw.lengthSq() < 1e-8) fw.set(0, 0, -1)
+    const right = new THREE.Vector3().crossVectors(fw.normalize(), Y).normalize()
+    const next = c.position.clone().addScaledVector(right, dx * k)
+    if (!st.collision || this.bodyFree(next) || !this.bodyFree(c.position)) c.position.copy(next)
+  }
+
   private onPointerUp(e: PointerEvent) {
     const d = this.drag
     this.drag = null
     try { this.dom.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
     if (!d) return
+    if (d.mode === 'pivot') {
+      const hit = this.pick(e.clientX, e.clientY)
+      if (hit) this.setPivot(hit.point)
+      return
+    }
     if (d.mode === 'window') {
       this.windowEl.style.display = 'none'
       if (d.moved) this.zoomWindow(d.x, d.y, e.clientX, e.clientY)
@@ -739,10 +788,11 @@ export class NavigationController {
     const hit = this.pick(e.clientX, e.clientY)
     const mods = { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }
     if (this.hooks.onClickPoint?.(hit, mods)) return
-    if (mods.ctrl && hit) return this.setPivot(hit.point) // Ctrl+click: pivot, any tool
+    // Ctrl + click sets the pivot, except where clicking selects (there Ctrl adds or removes, as in Navisworks)
+    if (mods.ctrl && hit && !d.clickSelects && this.tool !== 'select' && !FIRST_PERSON.includes(this.tool)) return this.setPivot(hit.point)
     if (d.clickSelects) {
       this.hooks.onSelect?.(hit, mods)
-      if (hit) this.setPivot(hit.point) // the next orbit turns around what was clicked
+      if (hit && !mods.ctrl && !mods.shift) this.setPivot(hit.point) // the next orbit turns around what was clicked
       if (this.settings.orbitSelection) this.selectionChanged()
       return
     }
@@ -879,6 +929,8 @@ export class NavigationController {
       if (this.path) { this.path = null; this.changed(); return }
       if (this.anim) { this.anim = null; return }
       if (this.tool !== 'pointer' && this.tool !== 'orbit' && this.tool !== 'select') return this.exitToOrbit()
+      // Pointer / Select: Escape clears the selection (Navisworks)
+      this.hooks.onSelect?.(null, { shift: false, ctrl: false })
       return
     }
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
