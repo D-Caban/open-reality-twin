@@ -7,26 +7,26 @@ how to get there.
 
 ## Interface
 
-One screen, built around the question bar:
+One screen, built around the question bar, with as few buttons as possible:
 
-- **Stage** (left): the scene as an OpenUSD prim tree, `/World` → scan, splats, `VoxelGrid` → Architecture,
-  Storage, Equipment, MEP systems (by system) → prims; eye toggles on each layer; filter by id, class or system;
-  label review. Exports the stage as **OpenUSD (.usda)** in the browser, SimReady style: one `Cube` prim per object
-  with `SemanticsLabelsAPI` class labels, a UsdPreviewSurface material, a collider, a bound physics material, and a
-  rigid body with an estimated mass on movable things (`web/src/lib/usd.ts`, includes edits made in the page); also
-  MuJoCo and label files. With the engine running, **Omniverse (.usdc)** is the engine's validated stage (below).
-- **Properties** (right): the selected prim in a SimReady view: prim path, Transform, Semantics (fix or confirm the
-  class), Physics (material, body, mass, friction, collider), MEP, condition; with nothing selected, the stage
-  itself: units and up axis, **voxelization** figures (voxels, voxel size, grid, the triangles actually drawn after
-  greedy meshing against a cube per voxel, build time, spatial index), envelope, engine status and exports.
-- **Question bar** (bottom centre): ask anything, or type an id or class to find prims; with a prim selected it
-  suggests questions about it. Answers number the objects they name in the model and show their reasoning steps
-  (the spatial tools called).
-- **Tools** on the rail: add data, clash tests, what fits, points (X, Y, Z), knowledge graph, live twin, saved
-  views, render (greedy-meshed or ray-marched voxels, colour by material, semantic class or MEP system, sections).
-- **Triangles to voxels**: any design model (IFC, Revit, glTF, OBJ…) can be voxelized in the page at 96, 192 or 320
-  voxels along its longest side (`DesignModel.voxelize`), and drawn as voxels or triangles. A mesh opened on its own
-  can be handed to the spatial engine, which builds its scene graph so it can be asked about.
+- **One flow, no pipeline buttons.** Open or drop a scan, splat capture or model and it is analyzed on its own: the
+  engine voxelizes and segments it into the scene graph (a model alone takes the BIM path below), and one progress
+  line says only *Uploading*, *Analyzing your space* and *Almost ready*. With the engine offline the page voxelizes
+  the scan or model itself so it can still be explored. If analysis fails, one **Try again** button.
+- **Top bar**: the file name, a status dot (engine and GPU / CPU in its tooltip), **Open**, and one **Export** menu:
+  OpenUSD (.usda) made in the browser, SimReady style (one `Cube` prim per object with `SemanticsLabelsAPI` class
+  labels, a UsdPreviewSurface material, a collider, a bound physics material, and a rigid body with an estimated mass
+  on movable things, `web/src/lib/usd.ts`, including edits made in the page); with the engine, its documents (floor
+  plan SVG / DXF, audit report, **Omniverse (.usdc)**, scene graph, objects); MuJoCo and label files.
+- **Rail** (left): **Model** (the prim tree, `/World` → scan, splats, model → Architecture, Storage, Equipment, MEP
+  systems → prims, with eye toggles, find by id, class or system, label review), **Add** (more data and design
+  models), **Live twin** (when there is one), and **More**: clash tests, what fits, points (X, Y, Z), findings
+  (knowledge graph), saved views, appearance (colour by material, object type or system; solid or volume; sky,
+  shadows, edges).
+- **Properties** (right) open only with a selection: prim path, Transform, Semantics (fix or confirm the class),
+  Physics (material, body, mass, friction), MEP, condition.
+- **Question bar** (bottom centre): ask anything, or type an id or class to find objects; with one selected it
+  suggests questions about it. Answers number the objects they name in the model; *How* shows the spatial tools used.
 
 The original MVP description follows.
 
@@ -163,8 +163,8 @@ On each appended model's card (Models panel):
 
 ## Appending design models (BIM / CAD)
 
-**Models (BIM / CAD)** on the left rail appends design models to the open scan (or opens them on their own): drop the
-file anywhere or press *Append model…*. Each model is placed on the scan (centred, standing on its floor) and can be
+**Add** on the left rail appends design models to the open scan (or opens them on their own): drop the
+file anywhere or press *Add a model…*. Each model is placed on the scan (centred, standing on its floor) and can be
 moved (feet), turned (degrees), re-scaled to its true unit, faded or hidden. Its elements are picked, measured,
 sectioned, cropped and layout- / clash-checked together with the scan; clicking one shows its name, category, type,
 level, size (feet and inches), GlobalId and properties. Placements are saved with the scan's job.
@@ -185,8 +185,8 @@ guess the panel lets you correct. With the API offline, the browser itself reads
 
 ### Segmenting a design model (BIM path)
 
-A model opened on its own goes through the same three steps as a scan: **Voxelize** (in the page), **Segment** and
-**Ask**. Segment does not treat the model as a point cloud: the engine (`seg3d.bim`) reads its elements and keeps what
+A model opened on its own is analyzed like a scan, with no button to press. The engine does not treat the model as a
+point cloud: the engine (`seg3d.bim`) reads its elements and keeps what
 the model already knows.
 
 - **Classes from the model.** IFC classes and element names become scene-graph classes (`IfcWall` → wall,

@@ -48,10 +48,10 @@ import {
   type SegObject,
   type SegmentResult,
 } from './lib/api'
-import { orientSegObject, remapName } from './lib/orient'
+import { orientSegObject } from './lib/orient'
 import { buildPointObjectIndex } from './lib/pick'
 import { loadPly, type PlyCloud } from './lib/ply'
-import { feet, ftIn, M_PER_FT, sqft } from './lib/units'
+import { feet, ftIn, M_PER_FT } from './lib/units'
 import { isSplatFile, SplatLayer, type SplatQuality } from './viewer/SplatLayer'
 import TwinView from './components/TwinView'
 import Welcome from './components/Welcome'
@@ -78,7 +78,7 @@ import {
 
 type Mode = 'landing' | 'app'
 /** the left dock: the USD stage, adding data, the spatial reasoning tools, the live twin, views and rendering */
-type Panel = 'stage' | 'add' | 'clash' | 'layout' | 'points' | 'kg' | 'twin' | 'views' | 'display'
+type Panel = 'stage' | 'add' | 'clash' | 'layout' | 'points' | 'kg' | 'twin' | 'views' | 'display' | 'more'
 type SavedView = { name: string; pos: number[]; quat: number[]; up: number[] }
 type FitInfo = {
   box: THREE.Box3; ok: boolean; clashes: { label: string; k?: number; cells: number }[]
@@ -134,12 +134,15 @@ const SAMPLE = `${BASE}samples/warehouse`
 
 const boxOf = (o: SegObject) => new THREE.Box3(new THREE.Vector3(...o.aabb.min), new THREE.Vector3(...o.aabb.max))
 
+/** USD prim types the model tree does not label (the structure speaks for itself) */
+const PLAIN_TYPES = new Set(['Xform', 'Scope', 'Points', 'Gaussians', 'Volume', 'System', 'Class', 'Mesh', 'Voxels'])
+
 const mbOf = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
 
 /** Hand-over files the API makes (feet and inches; DXF in feet). */
 const DOCS: Record<DocumentName, { label: string; title: string; open?: boolean }> = {
   'floorplan.svg': { label: 'Floor plan (SVG)', title: 'Opens in the browser; scale bar in feet', open: true },
-  'floorplan.dxf': { label: 'DXF', title: 'Layered floor plan for CAD, units feet' },
+  'floorplan.dxf': { label: 'Floor plan (DXF)', title: 'Layered floor plan for CAD, units feet' },
   'report.html': { label: 'Audit report', title: 'Accessibility, spaces, racks, aisles, doors and walls in feet and inches', open: true },
   'scene.usda': { label: 'OpenUSD (text)', title: 'The engine\'s OpenUSD stage as text' },
   'scene.usdc': { label: 'Omniverse (.usdc)', title: 'OpenUSD stage for Omniverse and Isaac Sim: metres, Z up, materials, semantics labels, colliders, rigid bodies and masses; a design model\'s real element meshes. Passes NVIDIA\'s USD Asset Validator' },
@@ -193,13 +196,17 @@ export default function App() {
   const [pageMarks, setPageMarks] = useState<Mark[]>([])
   const [sceneFt, setSceneFt] = useState<unknown>(null)
   const [panel, setPanel] = useState<Panel | null>(null)
-  // navigation tools live behind the gear key at the foot of the left rail
+  // the navigation tools: always on a desktop, behind a key on a phone
   const [toolsOpen, setToolsOpen] = useState(() => !NARROW())
-  // the Properties panel (right) and the Stage panel's filter and open branches
+  // the Properties panel (right) opens with a selection; the Stage panel's filter and open branches
   const [propsOpen, setPropsOpen] = useState(() => !NARROW())
+  const [exportOpen, setExportOpen] = useState(false)
+  // what has been analyzed automatically already (one try each), and the one that failed
+  const autoTried = useRef(new Set<string>())
+  const [autoFail, setAutoFail] = useState<string | null>(null)
   const [stageFilter, setStageFilter] = useState('')
   const [stageOpen, setStageOpen] = useState<Set<string>>(() => new Set(['vox']))
-  const [voxRes, setVoxRes] = useState(192)
+  const voxRes = 192
   const [dockBody, setDockBody] = useState<HTMLDivElement | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
   const [flyTo, setFlyTo] = useState<{ box: THREE.Box3; n: number } | null>(null)
@@ -1109,6 +1116,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     setSplat((cur) => { cur?.dispose(); return null })
     setDesignModels((cur) => { cur.forEach((m) => m.dispose()); return [] })
     attachedFor.current = null
+    autoTried.current.clear()
+    setAutoFail(null)
   }
 
   // ------------------------------------------------------------------ loading
@@ -1184,11 +1193,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     if (files.length) openFilesRef.current(files)
   }, [])
 
-  const runSegment = useCallback(async () => {
-    if (!jobId) {
-      setError('Upload to API first (start the Python API, then re-drop the file).')
-      return
-    }
+  const runSegment = useCallback(async (): Promise<boolean> => {
+    if (!jobId) return false
     const first = 'Queuing segmentation job…'
     setBusy(first)
     setSegProgress({ active: true, stage: first, percent: null })
@@ -1220,8 +1226,10 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         setKg(know ? new TripleStore(know) : null)
         if (vox) { setShowModel(true); setShowPoints(false) }
       }
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+      return false
     } finally {
       setBusy(null)
       setSegProgress({ active: false, stage: '', percent: null })
@@ -1321,12 +1329,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    if (params.get('pickdemo') !== '1' || !jobId || result || busy) return
-    void runSegment()
-  }, [jobId, result, busy, runSegment])
-
   // ------------------------------------------------------------------ appended design models (BIM / CAD)
   /** the open scan's middle and floor: where a new model goes */
   const baseBox = useCallback((): THREE.Box3 | null => {
@@ -1348,7 +1350,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   const appendModel = useCallback(async (file: File, unit?: string | null) => {
     const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase()
     setModelErr(null)
-    setPanel('add')
     const local = async () => {
       setModelBusy(`Reading ${file.name} in the browser…`)
       const { root, info } = await parseLocalModel(file)
@@ -1612,17 +1613,14 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   }
 
   // ------------------------------------------------------------------ the workspace
-  // panels open on a desktop once there is something to show; on a phone they wait to be asked
-  useEffect(() => { if (hasModel && !NARROW()) setPanel((p) => p ?? 'stage') }, [hasModel])
   const stageName = (fileName ?? designModels[0]?.name ?? 'Stage').replace(/\.[a-z0-9]+$/i, '').replace(/\s*\(.*\)\s*/, '').trim() || 'Stage'
   const stagePath = `/World/${primName(stageName)}`
-  const kind = twinOn && twinAssets.length ? 'Digital twin' : splat ? 'Gaussian splats' : sceneDoc ? 'Voxel scene graph' : cloud ? 'Point cloud' : designModels.length ? '3D model' : null
   const baseName = (fileName ?? 'scene').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w -]+/g, '').trim() || 'scene'
   const labelSource = (id: string) => (corrections[id] ? 'corrected' : confirmed.includes(id) ? 'reviewed' : 'segmentation')
   // any model opened on its own (IFC, Revit, glTF…) is segmented by its own elements on the engine (BIM path):
   // each element keeps its IFC class and name, the engine voxelizes it and builds the scene graph the questions run on
   const analyzable = !sceneDoc && !cloud && apiOk === true ? designModels.find((m) => m.placement.visible) ?? designModels[0] ?? null : null
-  const analyzeModel = async (m: DesignModel) => {
+  const analyzeModel = async (m: DesignModel): Promise<boolean> => {
     const stage = (s: string) => { setBusy(s); setSegProgress({ active: true, stage: s, percent: null }) }
     setError(null)
     setThread([])
@@ -1653,7 +1651,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         fetchVoxels(model.id).catch(() => null),
         fetchKnowledge<KnowledgeJson>(model.id),
       ])
-      if (!doc) throw new Error('The engine segmented the model but its scene graph could not be read. Run Segment again.')
+      if (!doc) throw new Error(`${m.name} was read, but its analysis could not be loaded.`)
       // the scene graph is in the model's own frame: the model goes back there, under its voxels
       model.setPlacement({ x: 0, y: 0, z: 0, rot: 0, unit: model.info.units, visible: !vox })
       bumpModels()
@@ -1667,8 +1665,10 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       setKg(know ? new TripleStore(know) : null)
       setShowModel(true)
       setShowPoints(false)
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+      return false
     } finally {
       setBusy(null)
       setSegProgress({ active: false, stage: '', percent: null })
@@ -1680,10 +1680,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   }
   const fmtN = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)} M` : n >= 1e4 ? `${(n / 1e3).toFixed(1)} k` : n.toLocaleString())
   const inches = (m: number) => ftIn(m).replace(/^0′ /, '')
-  const voxStats = useMemo(() => (voxels ? {
-    count: voxels.count, size: voxels.voxelSize, dims: voxels.dims, quads: voxels.stats.quads, chunks: voxels.stats.chunks,
-    ms: Math.round(voxels.stats.buildMs), mb: voxels.stats.textureMB, cubeTris: voxels.count * 12, drawnTris: voxels.stats.quads * 2,
-  } : null), [voxels])
   const modelsVisible = designModels.some((m) => m.placement.visible)
   const toggleModels = () => { const on = !modelsVisible; designModels.forEach((m) => m.setPlacement({ visible: on })); bumpModels() }
   const voxelizeModel = (k: number, res = voxRes) => {
@@ -1744,7 +1740,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       <button type="button" className="tr-main" data-object-id={r.dataId} title={r.title} onClick={r.onClick ?? r.onFlip} onDoubleClick={r.onDouble}>
         {r.colour ? <i className="sw" style={{ background: r.colour }} /> : null}
         <span className="tr-name">{r.label}</span>
-        {r.type ? <span className="tr-type">{r.type}</span> : null}
+        {r.type && !PLAIN_TYPES.has(r.type) ? <span className="tr-type">{r.type}</span> : null}
         {r.count !== undefined ? <span className="tr-count">{r.count}</span> : null}
       </button>
       {r.trail}
@@ -1759,48 +1755,70 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     onDouble: () => frame([k]),
   })
 
-  // ------------------------------------------------------------------ three steps: perceive, understand, reason
+  // ------------------------------------------------------------------ one flow: whatever is opened is analyzed
   const canAsk = Boolean(brain || (jobId && apiOk))
+  /** the open scan as voxels, made in the browser (the engine's analysis replaces it) */
   const perceive = () => {
-    if (cloud) {
-      setBusy('Voxelizing the scan…')
-      window.setTimeout(() => {
-        try { setPercept(voxelizeCloud(cloud)); setShowModel(true); setShowPoints(false); setShowSplats(false) }
-        catch (err) { setError(err instanceof Error ? err.message : String(err)) }
-        finally { setBusy(null) }
-      }, 30)
-      return
-    }
-    designModels.forEach((m, k) => { if (!m.voxel) voxelizeModel(k) })
+    if (!cloud) return
+    setBusy('Voxelizing the scan…')
+    window.setTimeout(() => {
+      try { setPercept(voxelizeCloud(cloud)); setShowModel(true); setShowPoints(false); setShowSplats(false) }
+      catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+      finally { setBusy(null) }
+    }, 30)
   }
-  const voxDone = Boolean(voxels) || designModels.some((m) => m.voxel)
-  const segRunning = segProgress.active
-  const segCan = apiOk === true && (cloud ? !!jobId : !!analyzable)
-  const voxNote = voxels ? `${fmtN(voxels.count)} voxels at ${inches(voxels.voxelSize)}`
-    : designModels.find((m) => m.voxelStats) ? `${fmtN(designModels.find((m) => m.voxelStats)!.voxelStats!.voxels)} voxels` : cloud ? `${fmtN(cloud.count)} points to grid` : `${fmtN(designModels.reduce((a, m) => a + m.triangles, 0))} triangles to grid`
-  const steps: { n: number; title: string; kind: string; note: string; state: 'done' | 'next' | 'running' | 'locked'; can: boolean; button: string; go: () => void }[] = [
-    { n: 1, title: 'Voxelize', kind: '3D perception', note: voxNote,
-      state: voxDone ? 'done' : (busy ?? modelBusy ?? '').startsWith('Voxeliz') ? 'running' : 'next', can: true, button: 'Voxelize', go: perceive },
-    { n: 2, title: 'Segment', kind: '3D scene understanding',
-      note: sceneDoc ? `${sceneDoc.objects.length.toLocaleString()} objects, ${new Set(sceneDoc.objects.map((o) => o.class)).size} classes` : apiOk === false ? 'Needs the spatial engine (offline)' : segRunning ? (segProgress.stage || busy || 'Working…') : 'Objects and their classes',
-      state: sceneDoc ? 'done' : segRunning ? 'running' : voxDone ? 'next' : 'locked', can: segCan, button: 'Segment',
-      go: () => { if (cloud && jobId) void runSegment(); else if (analyzable) void analyzeModel(analyzable) } },
-    { n: 3, title: 'Ask', kind: '3D spatial reasoning', note: canAsk && (sceneDoc || brain) ? 'Clearance, fit, routes, what is where' : 'Any question about the space',
-      state: thread.length ? 'done' : canAsk && (sceneDoc || brain) ? 'next' : 'locked', can: canAsk, button: 'Ask a question',
-      go: () => { askInputRef.current?.focus() } },
-  ]
-  const showSteps = hasModel && !thread.length && !route
+  // no buttons: a scan or a model is analyzed as soon as it is open, once. On the engine when it is online,
+  // else (or when the engine could not take it) in the browser, so the space can still be explored.
+  useEffect(() => {
+    if (busy || modelBusy || sceneDoc || apiOk === null) return
+    const once = (key: string, go: () => Promise<boolean> | void) => {
+      if (autoTried.current.has(key)) return
+      autoTried.current.add(key)
+      setAutoFail(null)
+      void go()?.then((ok) => { if (!ok) setAutoFail(key) })
+    }
+    if (apiOk && cloud && jobId && !result) return once(`scan:${jobId}`, runSegment)
+    if (analyzable) return once(`model:${analyzable.name}`, () => analyzeModel(analyzable))
+    if (cloud && !splat && !percept && !voxPayload && (apiOk === false || !jobId || autoFail)) return once(`local:${fileName}`, perceive)
+    if (!cloud && apiOk === false) designModels.forEach((m, k) => { if (!m.voxel) once(`local-model:${m.name}`, () => voxelizeModel(k)) })
+  })
+  const retryAnalysis = () => {
+    if (autoFail) autoTried.current.delete(autoFail)
+    setAutoFail(null)
+    setError(null)
+  }
+  const analyzing = segProgress.active || /^Voxeliz/.test(busy ?? modelBusy ?? '')
+  /** what the progress line says: where the file is, never how it is analyzed */
+  const friendly = (s: string | null) => {
+    if (!s) return null
+    if (/^Loading the scene graph/.test(s)) return 'Almost ready…'
+    if (analyzing) return 'Analyzing your space…'
+    const up = s.match(/^Uploading[^:]*: (.*)$/)
+    if (up) return `Uploading · ${up[1]}`
+    if (/^Uploading/.test(s)) return 'Uploading…'
+    if (/^(Parsing|Converting)/.test(s)) return 'Reading the scan…'
+    if (/^(Reading|Loading|Registering|Measuring)/.test(s)) return s.replace(/ in the browser/, '').replace(/: [\d.]+ MB/, '')
+    return 'Opening…'
+  }
+  const progress = friendly(busy ?? (panel === 'add' ? null : modelBusy))
 
-  const RAIL: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string; gap?: boolean }[] = [
-    { id: 'stage', label: 'Stage', show: true, icon: <><path d="M5 4v15.5M5 8.5h4M5 14h4M5 19.5h4" /><rect x="10" y="6.5" width="9.5" height="4" rx="1.2" /><rect x="10" y="12" width="9.5" height="4" rx="1.2" /><circle cx="5" cy="4" r="1.2" /></> },
-    { id: 'add', label: 'Add data', show: true, icon: <><path d="M12 4v16M4 12h16" /></>, badge: designModels.length ? String(designModels.length) : undefined },
-    { id: 'clash', label: 'Clash tests', show: Boolean(sceneFt), gap: true, icon: <><path d="M5 5l6 6M13 13l6 6M19 5l-6 6M11 13l-6 6" /><circle cx="12" cy="12" r="2" /></>, badge: clashOpen.length ? String(clashOpen.length) : undefined },
-    { id: 'layout', label: 'What fits', show: Boolean(voxels && api), icon: <path d="M4 9l8-4 8 4v7l-8 4-8-4zM4 9l8 4 8-4M12 13v7" /> },
-    { id: 'points', label: 'Points (X, Y, Z)', show: Boolean(api && voxels), icon: <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11zM12 7.5v5M9.5 10h5" />, badge: pins.length ? String(pins.length) : undefined },
-    { id: 'kg', label: 'Knowledge graph', show: Boolean(kg), icon: <><circle cx="6" cy="7" r="2.2" /><circle cx="18" cy="6" r="2.2" /><circle cx="12" cy="17" r="2.2" /><path d="M8 7.5l7.9-1.1M7.2 8.9l3.7 6.3M16.9 8l-3.8 7" /></>, badge: kg?.k.findings.length ? String(kg.k.findings.length) : undefined },
-    { id: 'twin', label: 'Live twin', show: twinAssets.length > 0, gap: true, icon: <path d="M3 12h4l3-8 4 16 3-8h4" />, badge: twinOn ? String(Object.values(twinStatus).filter((x) => x !== 'ok').length || '') || undefined : undefined },
-    { id: 'views', label: 'Saved views', show: Boolean(api && hasModel), icon: <><path d="M4 8h3l1.5-2h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>, badge: views.length ? String(views.length) : undefined },
-    { id: 'display', label: 'Render', show: hasModel, icon: <path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4" /> },
+  // secondary tools: one rail key (More) lists them
+  const TOOLS: { id: Panel; label: string; note: string; show: boolean; icon: ReactNode; badge?: string }[] = [
+    { id: 'clash', label: 'Clash tests', note: 'Find where things collide', show: Boolean(sceneFt), icon: <><path d="M5 5l6 6M13 13l6 6M19 5l-6 6M11 13l-6 6" /><circle cx="12" cy="12" r="2" /></>, badge: clashOpen.length ? String(clashOpen.length) : undefined },
+    { id: 'layout', label: 'What fits', note: 'Check whether a footprint fits the space', show: Boolean(voxels && api), icon: <path d="M4 9l8-4 8 4v7l-8 4-8-4zM4 9l8 4 8-4M12 13v7" /> },
+    { id: 'points', label: 'Points', note: 'Drop pins and read coordinates', show: Boolean(api && voxels), icon: <path d="M12 21s-6.5-6-6.5-11a6.5 6.5 0 0 1 13 0c0 5-6.5 11-6.5 11zM12 7.5v5M9.5 10h5" />, badge: pins.length ? String(pins.length) : undefined },
+    { id: 'kg', label: 'Findings', note: 'Facts and issues found in the space', show: Boolean(kg), icon: <><circle cx="6" cy="7" r="2.2" /><circle cx="18" cy="6" r="2.2" /><circle cx="12" cy="17" r="2.2" /><path d="M8 7.5l7.9-1.1M7.2 8.9l3.7 6.3M16.9 8l-3.8 7" /></>, badge: kg?.k.findings.length ? String(kg.k.findings.length) : undefined },
+    { id: 'views', label: 'Saved views', note: 'Save camera views and come back to them', show: Boolean(api && hasModel), icon: <><path d="M4 8h3l1.5-2h7L17 8h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>, badge: views.length ? String(views.length) : undefined },
+    { id: 'display', label: 'Appearance', note: 'Colours, sky and shadows', show: hasModel, icon: <path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4" /> },
+  ]
+  const shownTools = TOOLS.filter((t) => t.show)
+  const isTool = shownTools.some((t) => t.id === panel)
+  const RAIL: { id: Panel; label: string; show: boolean; icon: ReactNode; badge?: string; on?: boolean }[] = [
+    { id: 'stage', label: 'Model', show: hasModel, icon: <><path d="M5 4v15.5M5 8.5h4M5 14h4M5 19.5h4" /><rect x="10" y="6.5" width="9.5" height="4" rx="1.2" /><rect x="10" y="12" width="9.5" height="4" rx="1.2" /><circle cx="5" cy="4" r="1.2" /></> },
+    { id: 'add', label: 'Add', show: true, icon: <><path d="M12 4v16M4 12h16" /></>, badge: designModels.length ? String(designModels.length) : undefined },
+    { id: 'twin', label: 'Live twin', show: twinAssets.length > 0, icon: <path d="M3 12h4l3-8 4 16 3-8h4" />, badge: twinOn ? String(Object.values(twinStatus).filter((x) => x !== 'ok').length || '') || undefined : undefined },
+    { id: 'more', label: 'More', show: shownTools.length > 0, on: isTool, icon: <><circle cx="5.5" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="18.5" cy="12" r="1.4" /></>,
+      badge: clashOpen.length ? String(clashOpen.length) : undefined },
   ]
   const shownRail = RAIL.filter((k) => k.show)
   const selLabel = one ? `${one.id} · ${nice(one.class)}` : selected ? `${selected.id} · ${selected.label}` : selectedScene.length > 1 ? `${selectedScene.length} prims`
@@ -1810,7 +1828,11 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     ? [`What is ${one.id} and what is next to it?`, `How much clear height is above ${one.id}?`, `Take me to ${one.id}`, `Does anything clash with ${one.id}?`]
     : ASK_SUGGESTIONS
   const dockOpen = panel !== null
-  const showPropsPanel = propsOpen && hasModel
+  // Properties belong to a selection: they open with one and go with it
+  const selKey = hasSel ? `${one?.id}|${selected?.id}|${selectedScene.length}|${selEl?.name}` : ''
+  useEffect(() => { if (selKey && !NARROW()) setPropsOpen(true) }, [selKey])
+  const showPropsPanel = propsOpen && hasModel && hasSel
+  const clearSel = () => { setSelected(null); setSelectedScene([]); setSelModel(null); setHighlight(null); setPageMarks([]) }
   const floorZ = Number(env?.floor_z ?? 0)
   const ftK = sceneUnit / M_PER_FT
 
@@ -1819,14 +1841,14 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
     <>
       <div className="dock-search">
         {I(<><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5" /></>, 15)}
-        <input type="search" value={stageFilter} placeholder="Filter prims: R2, duct, sprinkler…" aria-label="Filter prims" onChange={(e) => setStageFilter(e.target.value)} />
+        <input type="search" value={stageFilter} placeholder="Find: R2, duct, sprinkler…" aria-label="Find in the model" onChange={(e) => setStageFilter(e.target.value)} />
         {sceneDoc ? <button type="button" className={`mini${review ? ' on' : ''}`} aria-pressed={review} onClick={() => setReview((v) => !v)}
           title="Check labels: least confident first, then fix a class or confirm it in Properties">Review</button> : null}
       </div>
       <ul className="tree" role="tree" aria-label="Stage" ref={objectListRef}>
         {row({ key: 'world', depth: 0, label: 'World', type: 'Xform', on: false, onClick: () => { setSelected(null); setSelectedScene([]); setSelModel(null) }, title: stagePath })}
         {stageHits ? (
-          stageHits.length ? stageHits.map(({ o, k }) => objectRow(o, k, 1)) : <li className="tree-note">No prim matches “{stageFilter}”.</li>
+          stageHits.length ? stageHits.map(({ o, k }) => objectRow(o, k, 1)) : <li className="tree-note">Nothing matches “{stageFilter}”.</li>
         ) : review && sceneDoc ? listedScene.slice(0, 300).map(({ o, k }) => objectRow(o, k, 1)) : (
           <>
             {cloud && !splat ? row({ key: 'scan', depth: 1, label: 'Scan', type: 'Points', count: fmtN(cloud.count), title: `${stagePath}/Scan`,
@@ -1835,7 +1857,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               trail: eye(showSplats, 'the splats', () => setShowSplats((v) => !v)) }) : null}
             {splat ? row({ key: 'centres', depth: 1, label: 'Collision points', type: 'Points', count: fmtN(splat.stats.kept),
               trail: eye(showPoints, 'the splat centres', () => setShowPoints((v) => !v)) }) : null}
-            {voxels ? row({ key: 'vox', depth: 1, label: 'VoxelGrid', type: 'Volume', count: fmtN(voxels.count), open: stageOpen.has('vox'), onFlip: () => flip('vox'),
+            {voxels ? row({ key: 'vox', depth: 1, label: 'Model', type: 'Volume', count: fmtN(voxels.count), open: stageOpen.has('vox'), onFlip: () => flip('vox'),
               title: `${inches(voxels.voxelSize)} voxels`, trail: eye(showModel, 'the voxel model', () => setShowModel((v) => !v)) }) : null}
             {(voxels ? stageOpen.has('vox') : true) ? tree.map((n) => {
               const gk = `g:${n.group.id}`
@@ -1859,7 +1881,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               ]
             }) : null}
             {!sceneDoc && result ? [
-              row({ key: 'segs', depth: 1, label: 'Segments', type: 'Scope', count: objects.length, open: stageOpen.has('segs'), onFlip: () => flip('segs') }),
+              row({ key: 'segs', depth: 1, label: 'Objects', type: 'Scope', count: objects.length, open: stageOpen.has('segs'), onFlip: () => flip('segs') }),
               ...(stageOpen.has('segs') ? objects.map((obj) => row({ key: `s:${obj.id}`, depth: 2, label: obj.id, type: obj.label, on: selected?.id === obj.id,
                 onClick: () => { setSelectedScene([]); setSelModel(null); setSelected(obj) } })) : []),
             ] : null}
@@ -1874,17 +1896,31 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       </ul>
       {sceneDoc ? (
         <div className="dock-foot">
-          <span>{sceneDoc.objects.length.toLocaleString()} prims, {Object.keys(corrections).length} corrected, {confirmed.length} reviewed</span>
-          <div className="row">
-            <button type="button" className="btn sm" onClick={exportUSD} title="OpenUSD stage: one prim per object with semantics, physics material, collider and mass (SimReady style)">Export USD</button>
-            <button type="button" className="btn sm" onClick={exportMJCF} title="A sim-ready MuJoCo scene (MJCF): every object as a box with its material, friction and estimated mass">MuJoCo</button>
-            <button type="button" className="btn sm" onClick={() => exportLabels('json')}>Labels</button>
-            <button type="button" className="btn sm" onClick={() => exportLabels('md')}>Markdown</button>
-          </div>
+          <span>
+            {sceneDoc.objects.length.toLocaleString()} objects
+            {env?.footprint ? ` · ${feet(env.footprint[0] * sceneUnit)} × ${feet(env.footprint[1] * sceneUnit)}` : ''}
+            {env?.clear_height ? ` · ${ftIn(env.clear_height * sceneUnit)} clear` : ''}
+            {Object.keys(corrections).length ? ` · ${Object.keys(corrections).length} corrected` : ''}
+            {confirmed.length ? ` · ${confirmed.length} reviewed` : ''}
+          </span>
         </div>
       ) : null}
-      {!hasModel ? <p className="dock-empty">Nothing on the stage yet. Open a model, scan or twin to see its prims here.</p> : null}
+      {!hasModel ? <p className="dock-empty">Nothing open yet. Open a model, scan or twin to see what is in it.</p> : null}
     </>
+  )
+
+  const morePanel = (
+    <ul className="tool-list">
+      {shownTools.map((t) => (
+        <li key={t.id}>
+          <button type="button" className="tool-row" data-key={t.id} onClick={() => setPanel(t.id)}>
+            <span className="tool-ic">{I(t.icon, 18)}</span>
+            <span className="tool-text"><strong>{t.label}</strong><small>{t.note}</small></span>
+            {t.badge ? <span className="tool-badge">{t.badge}</span> : null}
+          </button>
+        </li>
+      ))}
+    </ul>
   )
 
   const addPanel = (
@@ -1898,31 +1934,16 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         <button type="button" className="btn sm" onClick={() => void loadSplatSample()}>Splat room</button>
         <button type="button" className="btn sm" onClick={() => void loadDemo()}>Room scan</button>
       </div>
-      {jobId && cloud && !sceneDoc ? (
-        <div className="callout-box">
-          <strong>Build the scene graph</strong>
-          <span>Segments the scan into objects, voxelizes it and builds the stage the questions run on.</span>
-          <button type="button" className="btn primary sm" disabled={!!busy || Boolean(sceneDoc && !result)} onClick={() => void runSegment()}>Segment and voxelize</button>
-        </div>
-      ) : null}
-      {segProgress.active ? (
-        <div className="progress-block" aria-live="polite">
-          <div className="progress-label"><span>{segProgress.stage}</span><span>{segProgress.percent == null ? '…' : `${segProgress.percent}%`}</span></div>
-          <div className={`progress-track${segProgress.percent == null ? ' indeterminate' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={segProgress.percent ?? undefined}>
-            <div className="progress-fill" style={segProgress.percent == null ? undefined : { width: `${segProgress.percent}%` }} />
-          </div>
-        </div>
-      ) : null}
       {error ? <p className="status error">{error}</p> : null}
 
       <h3 className="dock-h">Design models</h3>
-      <p className="note">Added to whatever is open, placed on its floor, and picked, measured, sectioned and clash-checked with it. Voxelize one to draw it as voxels.</p>
+      <p className="note">Layered on what is open and set on its floor.</p>
       <div className="row">
         <button type="button" className="btn sm" disabled={!!modelBusy} onClick={() => modelInputRef.current?.click()}>Add a model…</button>
       </div>
       {modelBusy ? (
         <div className="progress-block" aria-live="polite">
-          <div className="progress-label"><span>{modelBusy}</span><span>…</span></div>
+          <div className="progress-label"><span>{friendly(modelBusy)}</span></div>
           <div className="progress-track indeterminate" role="progressbar"><div className="progress-fill" /></div>
         </div>
       ) : null}
@@ -1931,7 +1952,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         const sz = m.worldBox().getSize(new THREE.Vector3())
         const pl = m.placement
         const ftv = (v: number) => Math.round((v / M_PER_FT) * 100) / 100
-        const vs = m.voxelStats
         return (
           <div key={m.id} className="model-card">
             <div className="model-head">
@@ -1944,31 +1964,12 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             <p className="note">{m.info.format}, {m.info.counts.elements.toLocaleString()} elements, {fmtN(m.triangles)} triangles, {feet(sz.x)} × {feet(sz.z)} × {feet(sz.y)} high</p>
             {m.info.warnings.map((w) => <p key={w} className="note warn">{w}</p>)}
 
-            <div className="voxelize">
-              <div className="voxelize-head">
-                <strong>Triangles to voxels</strong>
-                {m.voxel ? (
-                  <div className="seg sm" role="radiogroup" aria-label={`Draw ${m.name} as`}>
-                    <button type="button" role="radio" aria-checked={!m.asVoxels} className={!m.asVoxels ? 'on' : ''} onClick={() => { m.showVoxels(false); bumpModels() }}>Mesh</button>
-                    <button type="button" role="radio" aria-checked={m.asVoxels} className={m.asVoxels ? 'on' : ''} onClick={() => { m.showVoxels(true); bumpModels() }}>Voxels</button>
-                  </div>
-                ) : null}
+            {m.voxel ? (
+              <div className="seg sm" role="radiogroup" aria-label={`Draw ${m.name} as`}>
+                <button type="button" role="radio" aria-checked={!m.asVoxels} className={!m.asVoxels ? 'on' : ''} onClick={() => { m.showVoxels(false); bumpModels() }}>Mesh</button>
+                <button type="button" role="radio" aria-checked={m.asVoxels} className={m.asVoxels ? 'on' : ''} onClick={() => { m.showVoxels(true); bumpModels() }}>Voxels</button>
               </div>
-              {vs ? (
-                <p className="voxelize-out">
-                  <b>{fmtN(vs.triangles)}</b> triangles became <b>{fmtN(vs.voxels)}</b> voxels of {inches(vs.sizeM)}, drawn as <b>{fmtN(vs.quads * 2)}</b> triangles
-                  after greedy meshing ({vs.dims.join(' × ')} grid, {vs.ms} ms).
-                </p>
-              ) : <p className="note">Rasterise every triangle into a voxel grid: a fixed, small draw cost however detailed the model, and the same voxel form as the scans.</p>}
-              <div className="row">
-                <select value={voxRes} aria-label="Voxel resolution" onChange={(e) => setVoxRes(Number(e.target.value))}>
-                  <option value={96}>Coarse (96 along the longest side)</option>
-                  <option value={192}>Medium (192)</option>
-                  <option value={320}>Fine (320)</option>
-                </select>
-                <button type="button" className="btn primary sm" disabled={!!modelBusy} onClick={() => voxelizeModel(k)}>{m.voxel ? 'Voxelize again' : 'Voxelize'}</button>
-              </div>
-            </div>
+            ) : null}
 
             <div className="model-grid">
               <label>File units
@@ -2075,24 +2076,21 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       <div className="seg-row" role="group" aria-label="Scene">
         <button type="button" className={`chip${sky ? ' on' : ''}`} onClick={() => setSky((v) => !v)}>Sky</button>
         <button type="button" className={`chip${shadows ? ' on' : ''}`} onClick={() => setShadows((v) => !v)}>Shadows</button>
-        <button type="button" className={`chip${edges ? ' on' : ''}`} disabled={!voxels} onClick={() => setEdges((v) => !v)}>Voxel edges</button>
+        {voxels ? <button type="button" className={`chip${edges ? ' on' : ''}`} onClick={() => setEdges((v) => !v)}>Edges</button> : null}
       </div>
       {voxels ? (
         <>
-          <h3 className="dock-h">Voxel rendering</h3>
-          <div className="seg" role="radiogroup" aria-label="Voxel rendering">
-            <button type="button" role="radio" aria-checked={renderMode === 'raster'} className={renderMode === 'raster' ? 'on' : ''} onClick={() => setRenderMode('raster')}>Greedy mesh</button>
+          <h3 className="dock-h">Style</h3>
+          <div className="seg" role="radiogroup" aria-label="Style">
+            <button type="button" role="radio" aria-checked={renderMode === 'raster'} className={renderMode === 'raster' ? 'on' : ''} onClick={() => setRenderMode('raster')}>Solid</button>
             <button type="button" role="radio" aria-checked={renderMode === 'raymarch'} className={renderMode === 'raymarch' ? 'on' : ''} disabled={!voxels.canRaymarch}
-              onClick={() => setRenderMode('raymarch')}>Ray-marched</button>
+              onClick={() => setRenderMode('raymarch')}>Volume</button>
           </div>
-          <p className="note">{renderMode === 'raymarch'
-            ? 'One box, ray-marched through the voxel grid on the GPU: no model triangles at all.'
-            : 'Neighbouring voxel faces merged into large quads, in 64-voxel chunks the camera skips when out of view.'}</p>
-          <h3 className="dock-h">Colour</h3>
-          <div className="seg" role="radiogroup" aria-label="Colour">
+          <h3 className="dock-h">Colour by</h3>
+          <div className="seg" role="radiogroup" aria-label="Colour by">
             {(['materials', 'class', 'system'] as ColourMode[]).map((m) => (
               <button key={m} type="button" role="radio" aria-checked={colourMode === m} className={colourMode === m ? 'on' : ''} onClick={() => setColourMode(m)}>
-                {m === 'materials' ? 'Materials' : m === 'class' ? 'Semantic class' : 'MEP system'}
+                {m === 'materials' ? 'Material' : m === 'class' ? 'Object type' : 'System'}
               </button>
             ))}
           </div>
@@ -2132,7 +2130,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           <span>Section box around the selection</span>
           <button type="button" className="btn sm" onClick={() => setCrop(null)}>Clear</button>
         </div>
-      ) : <p className="note">Select prims, then Isolate in Properties for a section box around them.</p>}
+      ) : <p className="note">Select objects, then Isolate in Properties for a section box around them.</p>}
     </>
   )
 
@@ -2347,7 +2345,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
   )
   const sec = (title: string, schema: string | null, body: ReactNode) => (
     <section className="psec">
-      <h3>{title}{schema ? <code>{schema}</code> : null}</h3>
+      <h3 title={schema ?? undefined}>{title}</h3>
       {body}
     </section>
   )
@@ -2368,7 +2366,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       const sysName = one.mep ? sceneDoc?.systems?.find((x) => x.id === one.mep?.system)?.label ?? one.mep.system ?? null : null
       return (
         <>
-          {primHead(one.id, `Cube · ${nice(one.class)}`, primPath(one))}
+          {primHead(one.id, nice(one.class), primPath(one))}
           <div className="prop-actions">
             <button type="button" className="btn reason sm" disabled={!canAsk} onClick={() => void ask(`What is ${one.id} and what is next to it?`)}>Ask about {one.id}</button>
             <button type="button" className="btn sm" onClick={() => frame([k])}>Frame</button>
@@ -2391,8 +2389,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                     {classOptions.map((c) => <option key={c} value={c}>{nice(c)}</option>)}
                   </select></dd>
                 </div>
-                {typeof one.confidence === 'number' ? attr('Confidence', `${Math.round(one.confidence * 100)}%`, 'segmentation confidence') : null}
-                {attr('Label from', corrections[one.id] ? `you (was ${nice(corrections[one.id].from)})` : confirmed.includes(one.id) ? 'segmentation, reviewed' : 'segmentation')}
+                {typeof one.confidence === 'number' ? attr('Confidence', `${Math.round(one.confidence * 100)}%`) : null}
+                {attr('Label from', corrections[one.id] ? `you (was ${nice(corrections[one.id].from)})` : confirmed.includes(one.id) ? 'automatic, reviewed' : 'automatic')}
               </dl>
               <button type="button" className={`btn sm${confirmed.includes(one.id) ? ' on' : ''}`} aria-pressed={confirmed.includes(one.id)} onClick={() => toggleConfirm(one.id)}>
                 {confirmed.includes(one.id) ? 'Reviewed ✓' : 'Confirm label'}
@@ -2410,7 +2408,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
               {attr('Body', ph.movable ? 'Rigid body (movable)' : 'Static collider', ph.movable ? 'physics:rigidBodyEnabled' : 'PhysicsCollisionAPI')}
               {attr('Mass', `${Math.round(ph.mass * 2.20462).toLocaleString()} lb (estimate)`, 'physics:mass')}
               {attr('Friction', String(ph.friction), 'physics:staticFriction')}
-              {attr('Collider', voxels ? `voxel occupancy, ${inches(voxels.voxelSize)}` : 'bounding box')}
             </dl>
           ))}
           {one.mep ? sec('MEP', null, (
@@ -2490,98 +2487,37 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         </>
       )
     }
-    // nothing selected: the stage itself
-    const idxCells = api?.index()?.size ?? 0
-    const voxModels = designModels.filter((m) => m.voxelStats)
-    return (
-      <>
-        {primHead(stageName, kind ?? 'Stage', stagePath)}
-        {sec('Stage', 'UsdStage', (
-          <dl className="attrs">
-            {attr('Up axis', 'Z', 'upAxis')}
-            {attr('Units', sceneDoc?.meta?.units === 'ft' || voxels ? 'feet (0.3048 m)' : 'metres', 'metersPerUnit')}
-            {sceneDoc ? attr('Prims', sceneDoc.objects.length.toLocaleString()) : null}
-            {sceneDoc?.systems?.length ? attr('MEP systems', String(sceneDoc.systems.length)) : null}
-            {splat ? attr('Gaussian splats', fmtN(splat.stats.splats)) : cloud ? attr('Points', fmtN(cloud.count)) : null}
-            {cloud ? attr('Scan frame', remapName(cloud.orient)) : null}
-            {designModels.length ? attr('Design models', `${designModels.length} model${designModels.length === 1 ? '' : 's'}, ${fmtN(designModels.reduce((s, m) => s + m.triangles, 0))} triangles`) : null}
-          </dl>
-        ))}
-        {voxStats || voxModels.length ? sec('Voxelization', null, (
-          <>
-            {voxStats ? (
-              <>
-                <div className="vox-figure" aria-hidden="true">
-                  <span style={{ width: `${Math.max(2, (voxStats.drawnTris / voxStats.cubeTris) * 100)}%` }} />
-                </div>
-                <p className="vox-line">
-                  <b>{fmtN(voxStats.count)}</b> voxels drawn with <b>{fmtN(voxStats.drawnTris)}</b> triangles, {Math.round((1 - voxStats.drawnTris / voxStats.cubeTris) * 100)}% fewer than a cube per voxel ({fmtN(voxStats.cubeTris)}).
-                </p>
-                <dl className="attrs">
-                  {attr('Voxel size', inches(voxStats.size))}
-                  {attr('Grid', voxStats.dims.join(' × '))}
-                  {attr('Rendering', renderMode === 'raymarch' ? 'Ray-marched' : `Greedy mesh, ${voxStats.chunks} chunks`)}
-                  {voxStats.mb ? attr('Volume texture', `${voxStats.mb.toFixed(1)} MB`) : null}
-                  {attr('Built in', `${voxStats.ms} ms`)}
-                  {idxCells ? attr('Spatial index', `${fmtN(idxCells)} cells`, 'occupancy grid for picking, walking, fit and clash checks') : null}
-                </dl>
-              </>
-            ) : null}
-            {voxModels.map((m) => (
-              <p key={m.id} className="vox-line"><b>{m.name}</b>: {fmtN(m.voxelStats!.triangles)} triangles to {fmtN(m.voxelStats!.voxels)} voxels, drawn with {fmtN(m.voxelStats!.quads * 2)}.</p>
-            ))}
-          </>
-        )) : designModels.length ? sec('Voxelization', null, (
-          <>
-            <p className="note">Turn a model's triangles into voxels for a fixed, small draw cost and the same voxel form the scans have.</p>
-            <button type="button" className="btn primary sm" disabled={!!modelBusy} onClick={() => { voxelizeModel(0); setPanel('add') }}>Voxelize {designModels[0].name}</button>
-          </>
-        )) : null}
-        {env?.footprint || env?.clear_height || env?.floor_area ? sec('Envelope', null, (
-          <dl className="attrs">
-            {env?.footprint ? attr('Footprint', `${feet(env.footprint[0] * sceneUnit)} × ${feet(env.footprint[1] * sceneUnit)}`) : null}
-            {env?.clear_height ? attr('Clear height', ftIn(env.clear_height * sceneUnit)) : null}
-            {env?.floor_area ? attr('Floor area', sqft(env.floor_area * sceneUnit * sceneUnit)) : null}
-          </dl>
-        )) : null}
-        {analyzable ? sec('Ask about this model', null, (
-          <>
-            <p className="note">The spatial engine samples the mesh into points, voxelizes it, segments it into objects and builds the scene graph the questions run on. The model is replaced by that version.</p>
-            <button type="button" className="btn reason sm" disabled={!!busy} onClick={() => void analyzeModel(analyzable)}>Build a scene graph from {analyzable.name}</button>
-          </>
-        )) : null}
-        {sec('Reasoning', null, (
-          <dl className="attrs">
-            {attr('Engine', apiOk ? 'seg3d API online' : brain ? 'In the browser' : 'Not ready')}
-            {apiOk && gpu && gpu.backend !== 'checking' ? attr('Compute', (
-              <span title={[gpu.library, gpu.reason, gpu.note].filter(Boolean).join(' · ')}>
-                {gpu.backend === 'cuda' ? `GPU · ${gpu.device ?? 'NVIDIA'}` : gpu.nvidia_gpu ? `CPU · ${gpu.nvidia_gpu.name} not used` : 'CPU'}
-              </span>
-            )) : null}
-            {attr('Questions', canAsk ? 'Ready' : cloud ? 'Build the scene graph first' : analyzable ? 'Build a scene graph first' : designModels.length ? 'Need the spatial engine' : 'Open something first')}
-            {kg ? attr('Knowledge graph', `${fmtN(kg.size)} triples`) : null}
-            {clashRun ? attr('Clash tests', clashOpen.length ? `${clashOpen.length} open` : 'All passing') : null}
-          </dl>
-        ))}
-        {sceneDoc || (jobId && apiOk && sceneReady) ? sec('Export', null, (
-          <div className="row">
-            {sceneDoc ? <button type="button" className="btn primary sm" onClick={exportUSD}>OpenUSD (.usda)</button> : null}
-            {jobId && apiOk && sceneReady ? (delivs?.documents ?? (['floorplan.svg', 'floorplan.dxf', 'report.html'] as DocumentName[])).filter((n) => n !== 'scene.usda').map((name) => {
-              const doc = DOCS[name]
-              return (
-                <a key={name} className="btn sm" href={deliverableUrl(jobId, name)} title={doc.title} {...(doc.open ? { target: '_blank', rel: 'noreferrer' } : { download: true })}>
-                  {name === 'objects.zip' && delivs ? `${Object.keys(delivs.objects).length} objects (PLY)` : doc.label}
-                </a>
-              )
-            }) : null}
-            {jobId && apiOk && splat && !sceneReady ? <a className="btn sm" href={deliverableUrl(jobId, 'splat.spz')} download title={DOCS['splat.spz'].title}>{DOCS['splat.spz'].label}</a> : null}
-          </div>
-        )) : null}
-      </>
-    )
+    return null
   })()
 
-  const dockTitle = RAIL.find((k) => k.id === panel)?.label
+  // every download in one menu
+  useEffect(() => {
+    if (!exportOpen) return
+    const off = (e: Event) => { if (!(e.target as HTMLElement).closest?.('.menu-wrap')) setExportOpen(false) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setExportOpen(false) }
+    document.addEventListener('pointerdown', off)
+    document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('pointerdown', off); document.removeEventListener('keydown', esc) }
+  }, [exportOpen])
+  const exportItems: { key: string; label: string; title?: string; go?: () => void; href?: string; open?: boolean }[] = []
+  if (sceneDoc) exportItems.push({ key: 'usda', label: 'OpenUSD (.usda)', title: 'One prim per object with semantics, physics material, collider and mass (SimReady style)', go: exportUSD })
+  if (jobId && apiOk && sceneReady) {
+    for (const name of (delivs?.documents ?? (['floorplan.svg', 'floorplan.dxf', 'report.html'] as DocumentName[])).filter((n) => n !== 'scene.usda')) {
+      exportItems.push({ key: name, label: name === 'objects.zip' && delivs ? `${Object.keys(delivs.objects).length} objects (PLY, ZIP)` : DOCS[name].label,
+        title: DOCS[name].title, href: deliverableUrl(jobId, name), open: DOCS[name].open })
+    }
+  }
+  if (jobId && apiOk && splat && !sceneReady) exportItems.push({ key: 'spz', label: DOCS['splat.spz'].label, title: DOCS['splat.spz'].title, href: deliverableUrl(jobId, 'splat.spz') })
+  if (sceneDoc) {
+    exportItems.push({ key: 'mjcf', label: 'MuJoCo scene (MJCF)', title: 'Every object as a box with its material, friction and estimated mass', go: exportMJCF })
+    exportItems.push({ key: 'labels', label: 'Labels (JSON)', go: () => exportLabels('json') })
+    exportItems.push({ key: 'labels-md', label: 'Labels (Markdown)', go: () => exportLabels('md') })
+  }
+  const engineTitle = apiOk
+    ? `Engine online${gpu && gpu.backend !== 'checking' ? ` · ${gpu.backend === 'cuda' ? `GPU (${gpu.device ?? 'NVIDIA'})` : 'CPU'}` : ''}`
+    : apiOk === false ? 'Working offline: files open in the browser; questions need the engine' : 'Connecting…'
+
+  const dockTitle = RAIL.find((k) => k.id === panel)?.label ?? TOOLS.find((t) => t.id === panel)?.label
 
   return (
     <div
@@ -2608,23 +2544,28 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           </svg>
           <strong>VoxelMind</strong>
         </div>
-        {hasModel ? (
-          <div className="crumb" title={fileName ?? undefined}>
-            <code>{stagePath}</code>
-            {kind ? <span className="kind">{kind}</span> : null}
-          </div>
-        ) : <div className="crumb" />}
+        <div className="crumb" title={fileName ?? undefined}>{hasModel ? <span className="file-name">{stageName}</span> : null}</div>
         <div className="top-actions">
-          <span className={`engine ${apiOk ? 'ok' : apiOk === false ? 'off' : ''}`} title={apiOk ? 'The seg3d spatial engine is online' : apiOk === false ? 'Engine offline: questions are answered in the browser' : 'Checking the engine…'}>
-            <i />{apiOk ? 'Engine online' : apiOk === false ? 'In-browser' : 'Connecting'}
+          <span className={`engine ${apiOk ? 'ok' : apiOk === false ? 'off' : ''}`} title={engineTitle} aria-label={engineTitle}>
+            <i />{apiOk === false ? 'Offline' : null}
           </span>
           <button type="button" className="btn sm" onClick={() => openInputRef.current?.click()}>Open</button>
-          {sceneDoc ? <button type="button" className="btn primary sm" onClick={exportUSD} title="Download the stage as OpenUSD (.usda), SimReady style">Export USD</button> : null}
-          {hasModel ? (
-            <button type="button" className={`icon-btn${showPropsPanel ? ' on' : ''}`} aria-pressed={showPropsPanel} aria-label="Properties" title="Properties"
-              onClick={() => (showPropsPanel ? setPropsOpen(false) : showProps())}>
-              {I(<><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M14.5 4.5v15" /></>)}
-            </button>
+          {exportItems.length ? (
+            <div className="menu-wrap">
+              <button type="button" className="btn primary sm" aria-haspopup="menu" aria-expanded={exportOpen} onClick={() => setExportOpen((v) => !v)}>
+                Export {I(<path d="m7 10 5 5 5-5" />, 14)}
+              </button>
+              {exportOpen ? (
+                <div className="menu" role="menu">
+                  {exportItems.map((x) => (x.href ? (
+                    <a key={x.key} role="menuitem" href={x.href} title={x.title} onClick={() => setExportOpen(false)}
+                      {...(x.open ? { target: '_blank', rel: 'noreferrer' } : { download: true })}>{x.label}</a>
+                  ) : (
+                    <button key={x.key} type="button" role="menuitem" title={x.title} onClick={() => { setExportOpen(false); x.go?.() }}>{x.label}</button>
+                  )))}
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </header>
@@ -2632,7 +2573,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       {/* ---------------------------------------------------------------- rail + dock */}
       <nav className="rail" aria-label="Panels">
         {shownRail.map((k) => (
-          <button key={k.id} type="button" data-key={k.id} className={`rail-btn${panel === k.id ? ' on' : ''}${k.gap ? ' gap' : ''}`} aria-pressed={panel === k.id}
+          <button key={k.id} type="button" data-key={k.id} className={`rail-btn${panel === k.id || k.on ? ' on' : ''}`} aria-pressed={panel === k.id || !!k.on}
             aria-label={k.label} onClick={() => togglePanel(k.id)}>
             {I(k.icon, 20)}
             <span className="rail-tip">{k.label}</span>
@@ -2643,8 +2584,8 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
       {dockOpen ? (
         <aside className="dock" aria-label={dockTitle}>
           <header className="dock-head">
+            {isTool ? <button type="button" className="back" aria-label="Back to More" onClick={() => setPanel('more')}>{I(<path d="m15 6-6 6 6 6" />, 16)}</button> : null}
             <strong>{dockTitle}</strong>
-            {panel === 'stage' && hasModel ? <code className="dock-sub">{stagePath}</code> : null}
             <button type="button" className="x" aria-label="Close panel" onClick={() => setPanel(null)}>×</button>
           </header>
           <div className="dock-body" ref={setDockBody}>
@@ -2656,6 +2597,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
             {panel === 'clash' ? clashPanel : null}
             {panel === 'kg' ? kgPanel : null}
             {panel === 'points' ? pointsPanel : null}
+            {panel === 'more' ? morePanel : null}
           </div>
         </aside>
       ) : null}
@@ -2665,8 +2607,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         <aside className="props-panel" aria-label="Properties">
           <header className="dock-head">
             <strong>Properties</strong>
-            {hasSel ? <button type="button" className="btn ghost xs" onClick={() => { setSelected(null); setSelectedScene([]); setSelModel(null); setHighlight(null); setPageMarks([]) }}>Show stage</button> : null}
-            <button type="button" className="x" aria-label="Close properties" onClick={() => setPropsOpen(false)}>×</button>
+            <button type="button" className="x" aria-label="Close properties" onClick={clearSel}>×</button>
           </header>
           <div className="dock-body">{propertiesBody}</div>
         </aside>
@@ -2720,28 +2661,23 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           onHover={onHover}
         /> : null}
 
-        {hasModel ? (
-          <div className="vp-head">
-            <div className="seg" role="group" aria-label="What to draw">
-              {voxels ? <button type="button" aria-pressed={showModel} className={showModel ? 'on' : ''} onClick={() => setShowModel((v) => !v)}>Voxels</button> : null}
-              {splat ? <button type="button" aria-pressed={showSplats} className={showSplats ? 'on' : ''} onClick={() => setShowSplats((v) => !v)}>Splats</button> : null}
-              {cloud ? <button type="button" aria-pressed={showPoints} className={showPoints ? 'on' : ''} onClick={() => setShowPoints((v) => !v)}>Points</button> : null}
-              {designModels.length ? <button type="button" aria-pressed={modelsVisible} className={modelsVisible ? 'on' : ''} onClick={toggleModels}>Models</button> : null}
+        {hasModel ? (() => {
+          const draw = [
+            voxels ? <button key="v" type="button" aria-pressed={showModel} className={showModel ? 'on' : ''} onClick={() => setShowModel((v) => !v)}>Model</button> : null,
+            splat ? <button key="s" type="button" aria-pressed={showSplats} className={showSplats ? 'on' : ''} onClick={() => setShowSplats((v) => !v)}>Capture</button> : null,
+            cloud ? <button key="p" type="button" aria-pressed={showPoints} className={showPoints ? 'on' : ''} onClick={() => setShowPoints((v) => !v)}>Scan</button> : null,
+            designModels.length ? <button key="m" type="button" aria-pressed={modelsVisible} className={modelsVisible ? 'on' : ''} onClick={toggleModels}>Design</button> : null,
+          ].filter(Boolean)
+          return (
+            <div className="vp-head">
+              {draw.length > 1 ? <div className="seg" role="group" aria-label="What to show">{draw}</div> : null}
+              <button type="button" className={`icon-btn narrow-only${toolsOpen ? ' on' : ''}`} aria-pressed={toolsOpen} aria-label="Navigation and measuring tools" title="Navigation and measuring tools"
+                onClick={() => setToolsOpen((v) => !v)}>
+                {I(<><path d="M12 3v18M3 12h18" /><path d="m12 3-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5" /></>)}
+              </button>
             </div>
-            {voxels && !twinOn ? (
-              <select className="vp-select" value={colourMode} aria-label="Colour by" onChange={(e) => setColourMode(e.target.value as ColourMode)}>
-                <option value="materials">Materials</option>
-                <option value="class">Semantic class</option>
-                <option value="system">MEP system</option>
-              </select>
-            ) : null}
-            {voxStats ? <span className="vp-stat" title={`${voxStats.dims.join(' × ')} grid, greedy-meshed`}><b>{fmtN(voxStats.count)}</b> voxels at {inches(voxStats.size)}</span> : null}
-            <button type="button" className={`icon-btn${toolsOpen ? ' on' : ''}`} aria-pressed={toolsOpen} aria-label="Navigation and measuring tools" title="Navigation and measuring tools"
-              onClick={() => setToolsOpen((v) => !v)}>
-              {I(<><path d="M12 3v18M3 12h18" /><path d="m12 3-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5" /></>)}
-            </button>
-          </div>
-        ) : null}
+          )
+        })() : null}
 
         {voxels && api ? (
           <>
@@ -2773,25 +2709,6 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
         {/* ---------------------------------------------------------------- ask */}
         {hasModel ? (
           <div className={`askdock${askFocus ? ' focused' : ''}`}>
-            {showSteps ? (
-              <ol className="steps" aria-label="From geometry to answers">
-                {steps.map((st) => (
-                  <li key={st.n} className={`step ${st.state}${st.n === 3 ? ' reason' : ''}`}>
-                    <span className="step-n" aria-hidden="true">{st.state === 'done' ? '✓' : st.n}</span>
-                    <div className="step-text">
-                      <strong>{st.title}</strong>
-                      <span className="step-kind">{st.kind}</span>
-                      <span className="step-note">{st.note}</span>
-                    </div>
-                    {st.state === 'next' || st.state === 'running' ? (
-                      <button type="button" className={`btn sm ${st.n === 3 ? 'reason' : 'primary'}`} disabled={st.state === 'running' || !st.can} onClick={st.go}>
-                        {st.state === 'running' ? 'Working…' : st.button}
-                      </button>
-                    ) : null}
-                  </li>
-                ))}
-              </ol>
-            ) : null}
             {thread.length && threadOpen ? (
               <ol className="thread" aria-live="polite" ref={(el) => { if (el) el.scrollTop = el.scrollHeight }}>
                 {thread.map((t, k) => {
@@ -2800,7 +2717,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                     <li key={k}>
                       <p className="t-q">{t.q}</p>
                       <div className="t-a">
-                        <p className="t-live"><span className="reasoning" aria-hidden="true" />{t.live ? brief(t.live).lead : t.tools.length ? `Measuring: ${t.tools[t.tools.length - 1].replace(/_/g, ' ')}` : 'Reasoning over the voxels…'}</p>
+                        <p className="t-live"><span className="reasoning" aria-hidden="true" />{t.live ? brief(t.live).lead : t.tools.length ? 'Measuring…' : 'Thinking…'}</p>
                       </div>
                     </li>
                   )
@@ -2859,7 +2776,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                     </button>
                   </li>
                 ))}
-                <li className="hits-foot">Enter asks the question. ↑ ↓ picks a prim.</li>
+                <li className="hits-foot">Enter asks the question. ↑ ↓ picks one.</li>
               </ul>
             ) : askFocus && !question && canAsk && (!thread.length || one) ? (
               <div className="suggest" aria-label="Suggestions">
@@ -2898,7 +2815,7 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
                   type="text"
                   value={question}
                   autoComplete="off"
-                  placeholder={canAsk ? (one ? `Ask about ${one.id}, or anything in this space…` : 'Ask anything about this space, or find R2, ducts, class:rack…') : sceneDoc ? 'Find a prim: R2, ducts, class:rack…' : cloud ? 'Build the scene graph to ask about this scan' : analyzable ? 'Build a scene graph from the model to ask about it' : 'Asking about a model on its own needs the spatial engine'}
+                  placeholder={canAsk ? (one ? `Ask about ${one.id}, or anything in this space…` : 'Ask anything about this space, or find R2, ducts, racks…') : analyzing || busy ? 'Getting your space ready…' : sceneDoc ? 'Find: R2, ducts, racks…' : 'Questions need the engine online'}
                   aria-label="Ask the model or search it"
                   disabled={!canAsk && !sceneDoc}
                   onFocus={() => setAskFocus(true)}
@@ -2946,10 +2863,23 @@ ${items.map((v) => `- ${v.object}: ${v.where}, ${v.share_pct}%, ${ftIn(v.distanc
           <Welcome apiOk={apiOk} onOpen={() => openInputRef.current?.click()} onWarehouse={() => void loadWarehouse()}
             onSplats={() => void loadSplatSample()} onRoom={() => void loadDemo()} />
         ) : null}
-        {busy ? <div className="toast" role="status"><span className="reasoning" aria-hidden="true" />{busy}</div> : null}
-        {error && panel !== 'add' ? <button type="button" className="toast error" onClick={() => setError(null)}>{error} ×</button> : null}
+        {progress ? (
+          <div className={`toast progress${hasModel ? '' : ' center'}`} role="status">
+            <span className="reasoning" aria-hidden="true" />{progress}
+            <span className="progress-line" aria-hidden="true" />
+          </div>
+        ) : null}
+        {!progress && autoFail ? (
+          <div className="toast error" role="alert" title={error ?? undefined}>
+            We couldn’t analyze this file.
+            <button type="button" className="btn sm" onClick={retryAnalysis}>Try again</button>
+            <button type="button" className="x" aria-label="Dismiss" onClick={() => { setAutoFail(null); setError(null) }}>×</button>
+          </div>
+        ) : !progress && (error || (modelErr && panel !== 'add')) && panel !== 'add' ? (
+          <button type="button" className="toast error" onClick={() => { setError(null); setModelErr(null) }}>{error ?? modelErr} ×</button>
+        ) : null}
       </main>
-      {dragOver ? <div className="drop-veil">Drop to open: models are added, scans replace what is open</div> : null}
+      {dragOver ? <div className="drop-veil">Drop to open</div> : null}
     </div>
   )
 }
