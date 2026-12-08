@@ -12,8 +12,9 @@ One screen, built around the question bar:
 - **Stage** (left): the scene as an OpenUSD prim tree, `/World` → scan, splats, `VoxelGrid` → Architecture,
   Storage, Equipment, MEP systems (by system) → prims; eye toggles on each layer; filter by id, class or system;
   label review. Exports the stage as **OpenUSD (.usda)** in the browser, SimReady style: one `Cube` prim per object
-  with `SemanticsLabelsAPI` class labels, a collider, a bound physics material, and a rigid body with an estimated
-  mass on movable things (`web/src/lib/usd.ts`); also MuJoCo and label files.
+  with `SemanticsLabelsAPI` class labels, a UsdPreviewSurface material, a collider, a bound physics material, and a
+  rigid body with an estimated mass on movable things (`web/src/lib/usd.ts`, includes edits made in the page); also
+  MuJoCo and label files. With the engine running, **Omniverse (.usdc)** is the engine's validated stage (below).
 - **Properties** (right): the selected prim in a SimReady view: prim path, Transform, Semantics (fix or confirm the
   class), Physics (material, body, mass, friction, collider), MEP, condition; with nothing selected, the stage
   itself: units and up axis, **voxelization** figures (voxels, voxel size, grid, the triangles actually drawn after
@@ -226,10 +227,21 @@ convert | voxelize`).
 Health check: http://127.0.0.1:8787/health — `"seg3d": true` means segmentation is ready, `"voxelmind": true` means Q&A is ready.
 
 - **Deliverables** (Scan & files panel), all in feet and inches: floor plan as SVG or DXF (layered, units feet), an
-  HTML audit report, the OpenUSD stage (`scene.usda`, Omniverse / Isaac), the scene graph (`scene.graphml`) and every
+  HTML audit report, the OpenUSD stage (`scene.usdc` for Omniverse / Isaac Sim, `scene.usda` as text; see
+  "Omniverse stage" below), the scene graph (`scene.graphml`) and every
   object as its own PLY in the scan's coordinates (`objects.zip`; one object from the Selection panel).
   `GET /jobs/{id}/deliverables` lists them; `GET /jobs/{id}/deliverables/{floorplan.svg | floorplan.dxf | report.html |
-  scene.usda | scene.graphml | objects.zip | voxel-graph.npz}`; one object: `GET /jobs/{id}/files/objects/{ID}.ply`.
+  scene.usda | scene.usdc | scene.graphml | objects.zip | voxel-graph.npz}`; one object:
+  `GET /jobs/{id}/files/objects/{ID}.ply`.
+- **Omniverse stage** (`api/seg3d/scene/omniverse.py`), opened as is by Omniverse, Isaac Sim or any USD tool: Z up,
+  metres, kilograms, `defaultPrim` `/World`, the same prim paths as the Stage panel; a UsdPreviewSurface material per
+  class; `UsdSemantics` class labels (what Replicator reads for synthetic data); `UsdPhysics` scene with gravity,
+  colliders on solid prims, rigid bodies with estimated masses on movable things, physics materials (friction,
+  restitution, density); MEP relations as USD relationships. Design models keep their real element meshes (flat
+  normals, convex hulls on rigid bodies, triangle colliders on fixed ones); scans get the floor and the exterior walls,
+  cut at the doors so vehicles can drive out, plus aisles and spaces as guides. Checked with NVIDIA's USD Asset
+  Validator (`usd-validation-nvidia`, all default rules and the Physics category): the sample warehouse passes with no
+  issues, the IFC sample with no failures (warnings only for non-manifold edges in the IFC's own roof and wall solids).
 
 API flow: `POST /jobs` (upload) → `POST /jobs/{id}/segment` (starts a background job) → poll `GET /jobs/{id}` until `status` is `segmented` → `GET /jobs/{id}/scene`, `GET /jobs/{id}/voxels.vxm` (voxel model; `voxels.json` is the same model as JSON) and `POST /jobs/{id}/ask {"question": "...", "units": "imperial"}`.
 `POST /jobs/from-scene {"scene": {...}}` starts a job from an existing metric scene graph (the sample warehouse uses it, so Q&A and deliverables work without uploading a scan).

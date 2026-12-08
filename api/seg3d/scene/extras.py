@@ -1,6 +1,6 @@
 """Exports for a processed scan: hand-over documents and every object as its own point cloud.
 
-  write_documents   floorplan.svg / floorplan.dxf / report.html (feet by default), scene.usda (OpenUSD,
+  write_documents   floorplan.svg / floorplan.dxf / report.html (feet by default), scene.usda / .usdc (OpenUSD,
                     when usd-core is installed) and scene.graphml (when networkx is installed)
   write_object_plys objects/<ID>.ply for every scene-graph object, in the scan's own coordinates, plus objects.zip
 """
@@ -17,11 +17,13 @@ import numpy as np
 
 from .render import object_index
 
-DOCUMENTS = ("floorplan.svg", "floorplan.dxf", "report.html", "scene.usda", "scene.graphml")
+DOCUMENTS = ("floorplan.svg", "floorplan.dxf", "report.html", "scene.usda", "scene.usdc", "scene.graphml")
 
 
-def write_documents(scene: dict[str, Any], out_dir: str | Path, units: str = "ft") -> list[str]:
-    """`scene` is the metric scene graph. Returns the file names written."""
+def write_documents(scene: dict[str, Any], out_dir: str | Path, units: str = "ft",
+                    usd: dict[str, Any] | None = None) -> list[str]:
+    """`scene` is the metric scene graph; `usd`: extra write_usd arguments (a design model's meshes).
+    Returns the file names written."""
     from .deliver import write_deliverables
 
     out = Path(out_dir)
@@ -30,8 +32,11 @@ def write_documents(scene: dict[str, Any], out_dir: str | Path, units: str = "ft
     try:
         from .interop import write_usd
 
-        write_usd(scene, out / "scene.usda")
-        made.append("scene.usda")
+        from pxr import Sdf
+
+        write_usd(scene, out / "scene.usda", **(usd or {}))
+        Sdf.Layer.FindOrOpen(str(out / "scene.usda")).Export(str(out / "scene.usdc"))  # binary crate: Omniverse
+        made += ["scene.usda", "scene.usdc"]
     except ImportError:  # usd-core not installed
         pass
     try:

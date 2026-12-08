@@ -195,7 +195,7 @@ export async function askScene(jobId: string, question: string, history: ChatTur
   return res.json()
 }
 
-export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.graphml' | 'objects.zip' | 'splat.spz' | 'voxel-graph.npz'
+export type DocumentName = 'floorplan.svg' | 'floorplan.dxf' | 'report.html' | 'scene.usda' | 'scene.usdc' | 'scene.graphml' | 'objects.zip' | 'splat.spz' | 'voxel-graph.npz'
 
 export function deliverableUrl(jobId: string, name: DocumentName): string {
   return `${API_BASE}/jobs/${jobId}/deliverables/${name}`

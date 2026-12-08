@@ -1205,8 +1205,9 @@ def put_attached(job_id: str, body: Attached) -> dict[str, Any]:
 
 
 DELIVERABLES = {"floorplan.svg": "image/svg+xml", "floorplan.dxf": "application/dxf", "report.html": "text/html",
-                "scene.usda": "text/plain", "scene.graphml": "application/xml", "objects.zip": "application/zip",
-                "splat.spz": "application/octet-stream", "voxel-graph.npz": "application/octet-stream"}
+                "scene.usda": "text/plain", "scene.usdc": "application/octet-stream", "scene.graphml": "application/xml",
+                "objects.zip": "application/zip", "splat.spz": "application/octet-stream",
+                "voxel-graph.npz": "application/octet-stream"}
 
 
 def _splat_source(job: Path) -> Path | None:
@@ -1248,6 +1249,22 @@ def get_splat_spz(job_id: str) -> FileResponse:
     return FileResponse(out, media_type="application/octet-stream", filename=f"{job_id}-splats.spz")
 
 
+def _design_meshes(job: Path, scene: dict) -> dict[str, Any] | None:
+    """A design model's own element meshes for the OpenUSD stage (scene graphs made from BIM elements only):
+    the stage then carries the model's real geometry instead of a box per object."""
+    if not (scene.get("meta") or {}).get("bim") or not _local(job, "model.glb") or not _local(job, "model.json"):
+        return None
+    try:
+        from seg3d.scene.omniverse import model_meshes
+
+        meshes, structure = model_meshes(job / "model.glb", json.loads((job / "model.json").read_text(encoding="utf-8")),
+                                         scene)
+        return {"meshes": meshes, "structure": structure}
+    except Exception:  # noqa: BLE001 — boxes still make a usable stage
+        (job / "usd.error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        return None
+
+
 @app.get("/jobs/{job_id}/deliverables")
 def list_deliverables(job_id: str) -> dict[str, Any]:
     """What this job can hand over: documents (made on first request) and per-object PLYs (made by the job)."""
@@ -1260,7 +1277,7 @@ def list_deliverables(job_id: str) -> dict[str, Any]:
     docs = ["floorplan.svg", "floorplan.dxf", "report.html"]
     try:
         import pxr  # noqa: F401
-        docs.append("scene.usda")
+        docs += ["scene.usda", "scene.usdc"]
     except ImportError:
         pass
     docs.append("scene.graphml")
@@ -1292,11 +1309,12 @@ def get_deliverable(job_id: str, name: str) -> FileResponse:
     if not _local(job, f"deliverables/{name}"):
         from seg3d.scene.extras import write_documents
 
+        scene = get_scene(job_id, units="m")
         with _CONVERT_LOCK:
-            made = write_documents(get_scene(job_id, units="m"), out, units="ft")
+            made = write_documents(scene, out, units="ft", usd=_design_meshes(job, scene))
         _share(job, *(f"deliverables/{m}" for m in made))
     if not (out / name).exists():
-        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda)")
+        raise HTTPException(503, f"{name} needs an optional package on the API (usd-core for scene.usda and scene.usdc)")
     return FileResponse(out / name, media_type=DELIVERABLES[name], filename=f"{job_id}-{name}")
 
 
