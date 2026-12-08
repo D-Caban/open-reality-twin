@@ -1,6 +1,6 @@
 /** Vertical navigation toolbar (right edge), the walk / fly HUD and the navigation settings panel. */
-import { useState, type ReactNode } from 'react'
-import { DEFAULT_SETTINGS, TOOL_KEYS, type NavSettings, type NavigationController, type Tool } from './NavigationController'
+import { useEffect, useState, type ReactNode } from 'react'
+import { DEFAULT_SETTINGS, FOV_MAX, FOV_MIN, TOOL_KEYS, type NavSettings, type NavigationController, type Tool } from './NavigationController'
 import { ftIn, ftPerS, M_PER_FT } from '../lib/units'
 
 const S = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' } as const
@@ -178,6 +178,31 @@ function Slider({ label, value, min, max, step, show, onChange }: {
   )
 }
 
+/** Slider with a number box: drag, or type an exact value. */
+function NumberSlider({ label, value, min, max, step, unit, onChange }: {
+  label: string; value: number; min: number; max: number; step: number; unit: string; onChange: (v: number) => void
+}) {
+  const [text, setText] = useState(String(value))
+  useEffect(() => setText(String(value)), [value])
+  const commit = () => {
+    const v = Number(text)
+    if (Number.isFinite(v) && text.trim() !== '') onChange(Math.min(max, Math.max(min, v)))
+    else setText(String(value))
+  }
+  return (
+    <label className="nav-slider">
+      <span>{label}</span>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} />
+      <span className="nav-num">
+        <input type="number" min={min} max={max} step={step} value={text} aria-label={`${label} (${unit})`}
+          onChange={(e) => setText(e.target.value)} onBlur={commit}
+          onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { commit(); (e.target as HTMLInputElement).blur() } }} />
+        {unit}
+      </span>
+    </label>
+  )
+}
+
 function Toggle({ label, checked, onChange, hint }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string }) {
   return (
     <label className="nav-toggle" title={hint}>
@@ -213,6 +238,7 @@ export function NavSettingsPanel({ ctl, settings: s, onClose }: SettingsProps) {
       </div>
       <Slider label="Walk speed" value={s.walkSpeed / M_PER_FT} min={1} max={30} step={0.5} show={ftPerS(s.walkSpeed)} onChange={(v) => set({ walkSpeed: v * M_PER_FT })} />
       <Slider label="Eye height" value={s.eyeHeight / M_PER_FT} min={2} max={8} step={1 / 12} show={ftIn(s.eyeHeight)} onChange={(v) => set({ eyeHeight: v * M_PER_FT })} />
+      <NumberSlider label="Field of view" value={s.fov} min={FOV_MIN} max={FOV_MAX} step={1} unit="°" onChange={(v) => set({ fov: v })} />
       <button type="button" className="secondary small" onClick={() => set({ ...DEFAULT_SETTINGS })}>Reset to defaults</button>
     </div>
   )

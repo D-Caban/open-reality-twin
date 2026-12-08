@@ -498,6 +498,8 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 0.02rem 0.3rem; border
 .nav-slider { display: grid; grid-template-columns: 7.6rem 1fr 4.4rem; align-items: center; gap: 0.4rem; color: var(--muted); }
 .nav-slider output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
 .nav-slider input { width: 100%; }
+.nav-num { display: flex; align-items: center; gap: 0.15rem; color: var(--text); }
+.nav-slider .nav-num input { width: 3.4rem; padding: 0.15rem 0.3rem; text-align: right; font-variant-numeric: tabular-nums; }
 .nav-toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 0.3rem 0.6rem; margin: 0.2rem 0; }
 .nav-toggle { display: flex; gap: 0.35rem; align-items: center; }
 .nav-seg { display: grid; gap: 0.3rem; color: var(--muted); }
