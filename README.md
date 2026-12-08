@@ -26,7 +26,7 @@ One screen, built around the question bar, with as few buttons as possible:
 - **Properties** (right) open only with a selection: prim path, Transform, Semantics (fix or confirm the class),
   Physics (material, body, mass, friction), MEP, condition.
 - **Question bar** (bottom centre): ask anything, or type an id or class to find objects; with one selected it
-  suggests questions about it. Answers number the objects they name in the model; *How* shows the spatial tools used.
+  suggests questions about it. Answers number the objects they name in the model; *How* shows the spatial tools used. The answers panel stays small: it shows the latest answer; − minimises it to one line, ⤢ expands it to the whole conversation (the size is remembered).
 
 The original MVP description follows.
 
